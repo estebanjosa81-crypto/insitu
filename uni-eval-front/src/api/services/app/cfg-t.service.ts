@@ -20,6 +20,13 @@ export interface ConfiguracionTipo {
     nombre: string;
     descripcion?: string | null;
   } | null;
+  // Inline scope fields (new schema — replaces scopes table)
+  periodo?: string | null;
+  sede?: string | null;
+  facultad?: string | null;
+  programa?: string | null;
+  semestre?: string | null;
+  grupo?: string | null;
   fecha_inicio: string;
   fecha_fin: string;
   es_cmt_gen: boolean;
@@ -94,11 +101,19 @@ export interface CreateCfgTRoleInput {
 }
 
 export interface CreateCfgTFullInput extends CreateConfiguracionTipoInput {
+  // Inline scope strings (new schema)
+  periodo: string;
+  sede?: string | null;
+  facultad?: string | null;
+  programa?: string | null;
+  semestre?: string | null;
+  grupo?: string | null;
   genera_autoeval?: boolean;
   autoeval_tipo_form_id?: number | null;
   autoeval_rol_mix_ids?: number[] | null;
-  scopes: CreateCfgTScopeInput[];
   roles: CreateCfgTRoleInput[];
+  /** @deprecated kept for backward compat, ignored by new backend */
+  scopes?: CreateCfgTScopeInput[];
 }
 
 export interface CreateCfgTFullResponse {

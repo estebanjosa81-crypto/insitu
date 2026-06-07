@@ -39,7 +39,10 @@ export function UserProgView({
     const searchLow = searchTerm.toLowerCase();
     return (
       up.datalogin?.user_name?.toLowerCase().includes(searchLow) ||
-      up.prog_nombre?.toLowerCase().includes(searchLow) ||
+      up.programa?.toLowerCase().includes(searchLow) ||
+      up.facultad?.toLowerCase().includes(searchLow) ||
+      up.sede?.toLowerCase().includes(searchLow) ||
+      up.periodo?.toLowerCase().includes(searchLow) ||
       up.datalogin?.user_email?.toLowerCase().includes(searchLow)
     );
   });
@@ -98,7 +101,7 @@ export function UserProgView({
         ) : (
           filteredUserProgs.map((userProg) => {
             const userData = userProg.datalogin;
-            const programName = userProg.prog_nombre;
+            const programName = userProg.programa;
 
             return (
               <div
@@ -145,7 +148,7 @@ export function UserProgView({
                          <div className="h-px w-20 bg-slate-100 group-hover:bg-indigo-100 transition-colors" />
                       </div>
                       <h3 className="text-2xl font-bold text-slate-900 tracking-tight line-clamp-2 min-h-[64px] group-hover:text-indigo-600 transition-colors">
-                        {programName || `IDENTIFICADOR: ${userProg.prog_id}`}
+                        {programName || [userProg.periodo, userProg.sede, userProg.facultad].filter(Boolean).join(' · ') || `ID: ${userProg.id}`}
                       </h3>
                     </div>
 

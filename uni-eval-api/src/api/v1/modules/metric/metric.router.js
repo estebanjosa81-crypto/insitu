@@ -3,8 +3,14 @@ const ctrl = require('./metric.controller');
 const pagination = require('@middlewares/http/pagination');
 const search = require('@middlewares/http/search');
 const sort = require('@middlewares/http/sort');
+const { ensureAuth } = require('@middlewares/auth.middleware');
 
 const router = express.Router();
+
+// Nuevo: Mount nuevo tipo_form metrics (tipo 2, 3, 4)
+router.use('/encuesta', require('./encuesta/metr.router'));
+router.use('/autoevaluacion', require('./autoevaluacion/metr.router'));
+router.use('/autoevaluacion-materia', require('./autoevaluacion-materia/metr.router'));
 
 // GET /metric/evaluations/summary?cfg_t=1&...filters
 router.get('/evaluations/summary', ctrl.summary);
@@ -14,6 +20,10 @@ router.get('/evaluations/summary/programas', ctrl.summaryByProgram);
 
 // GET /metric/evaluations/ranking?cfg_t=1&...filters
 router.get('/evaluations/ranking', ctrl.ranking);
+
+// GET /metric/evaluations/docente/:docente/comments/analysis?cfg_t=1&codigo_materia=6655
+// Runs local AI (Ollama) to summarize comments and return insights
+router.get('/evaluations/comments/analysis', ensureAuth, ctrl.docenteCommentsAnalysis);
 
 // GET /metric/evaluations/docente?cfg_t=1&docente=...&...filters
 // If docente is not provided, returns stats for all docentes (paginated)
@@ -39,24 +49,8 @@ router.get('/evaluations/docente/:docente/materias/:codigo_materia/completion', 
 // Returns metrics with comments; codigo_materia is optional via query
 router.get('/evaluations/docente/:docente/comments', ctrl.docenteComments);
 
-// GET /metric/evaluations/docente/:docente/comments/analysis?cfg_t=1&codigo_materia=6655
-// Runs local AI (Ollama) to summarize comments and return insightsdocenteCommentsAnalysis
-router.get('/evaluations/docente/:docente/comments/analysis', ctrl.docenteCommentsAnalysis);
-
 // GET /metric/evaluations/docente/:docente/report.docx?cfg_t=1&codigo_materia=6655&ai_mode=none|cached&...filters
 // ai_mode=none => genera reporte sin conclusiones IA; cached (default) => usa cmt_ai si existe
-router.get('/evaluations/docente/:docente/report.docx', ctrl.docenteReportDocx);
-
-// GET /metric/evaluations/reporte/programa?cfg_t=1&programa=...&periodo=...
-// Reporte detallado por programa: todos los docentes con métricas + AI cacheado + rankings
-router.get('/evaluations/reporte/programa', ctrl.reportePrograma);
-
-// GET /metric/evaluations/reporte/consolidado?cfg_t=1&sede=...&periodo=...
-// Reporte consolidado por sede/facultad: programas con métricas + top/bottom docentes
-router.get('/evaluations/reporte/consolidado', ctrl.reporteConsolidado);
-
-// GET /metric/evaluations/reporte/institucional?cfg_t=1&periodo=...
-// Reporte institucional: todas las sedes con métricas + aspectos globales + rankings
-router.get('/evaluations/reporte/institucional', ctrl.reporteInstitucional);
+router.get('/evaluations/docente/report.docx', ctrl.docenteReportDocx);
 
 module.exports = router;

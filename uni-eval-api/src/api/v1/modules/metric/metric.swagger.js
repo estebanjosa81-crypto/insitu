@@ -1,6 +1,6 @@
 /**
  * @swagger
- * /metric/evaluations/docente/{docente}/report.docx:
+ * /metric/evaluations/docente/report.docx:
  *   get:
  *     summary: Genera y descarga reporte DOCX del docente desde eval y eval_det
  *     description: Genera un documento Word con métricas, conclusiones y análisis de IA para el docente. Obtiene datos directamente de eval (conclusión general, fortalezas, debilidades) y eval_det (conclusiones por aspecto). Soporta filtros estándar.
@@ -8,7 +8,6 @@
  *     parameters:
  *       - in: path
  *         name: docente
- *         required: true
  *         schema:
  *           type: string
  *         description: ID/código del docente
@@ -33,17 +32,23 @@
  *           default: cached
  *         description: Modo de IA para el reporte. `none` genera el informe sin conclusiones IA, `cached` usa análisis previamente guardado en cmt_ai.
  *       - in: query
+ *         name: periodo
+ *         required: false
+ *         schema:
+ *           type: string
+ *         description: Filtrar por período
+ *       - in: query
  *         name: sede
  *         required: false
  *         schema:
  *           type: string
  *         description: Filtrar por sede
  *       - in: query
- *         name: periodo
+ *         name: facultad
  *         required: false
  *         schema:
  *           type: string
- *         description: Filtrar por período
+ *         description: Filtrar por facultad
  *       - in: query
  *         name: programa
  *         required: false
@@ -110,17 +115,23 @@
  *           type: string
  *         description: Código de la materia (opcional). Filtra a esa materia.
  *       - in: query
+ *         name: periodo
+ *         required: false
+ *         schema:
+ *           type: string
+ *         description: Filtrar por período
+ *       - in: query
  *         name: sede
  *         required: false
  *         schema:
  *           type: string
  *         description: Filtrar por sede
  *       - in: query
- *         name: periodo
+ *         name: facultad
  *         required: false
  *         schema:
  *           type: string
- *         description: Filtrar por período
+ *         description: Filtrar por facultad
  *       - in: query
  *         name: programa
  *         required: false
@@ -228,7 +239,7 @@
  */
 /**
  * @swagger
- * /metric/evaluations/docente/{docente}/comments/analysis:
+ * /metric/evaluations/comments/analysis:
  *   get:
  *     summary: Analiza comentarios con IA por materia y actualiza conclusiones en la BD
  *     description: |
@@ -241,7 +252,6 @@
  *     parameters:
  *       - in: path
  *         name: docente
- *         required: true
  *         schema:
  *           type: string
  *       - in: query
@@ -255,11 +265,15 @@
  *         schema:
  *           type: string
  *       - in: query
+ *         name: periodo
+ *         schema:
+ *           type: string
+ *       - in: query
  *         name: sede
  *         schema:
  *           type: string
  *       - in: query
- *         name: periodo
+ *         name: facultad
  *         schema:
  *           type: string
  *       - in: query
@@ -334,11 +348,15 @@
  *           type: string
  *         description: Código de la materia (opcional). Si se proporciona, filtra solo esa materia.
  *       - in: query
+ *         name: periodo
+ *         schema:
+ *           type: string
+ *       - in: query
  *         name: sede
  *         schema:
  *           type: string
  *       - in: query
- *         name: periodo
+ *         name: facultad
  *         schema:
  *           type: string
  *       - in: query
@@ -405,11 +423,15 @@
  *         schema:
  *           type: integer
  *       - in: query
+ *         name: periodo
+ *         schema:
+ *           type: string
+ *       - in: query
  *         name: sede
  *         schema:
  *           type: string
  *       - in: query
- *         name: periodo
+ *         name: facultad
  *         schema:
  *           type: string
  *       - in: query
@@ -486,11 +508,15 @@
  *           type: integer
  *         description: Configuration ID (e.g., 1)
  *       - in: query
+ *         name: periodo
+ *         schema:
+ *           type: string
+ *       - in: query
  *         name: sede
  *         schema:
  *           type: string
  *       - in: query
- *         name: periodo
+ *         name: facultad
  *         schema:
  *           type: string
  *       - in: query
@@ -667,7 +693,16 @@
  * @swagger
  * /metric/evaluations/ranking:
  *   get:
- *     summary: Ranking of docentes with Bayesian adjustment
+ *     summary: Ranking robusto de docentes (Bayes + participación + confianza)
+ *     description: |
+ *       Retorna ranking de docentes con score único `score_rank`.
+ *       Incluye docentes con respuestas en el ranking principal y también docentes sin respuestas (en cero) al final.
+ *
+ *       **Fórmulas principales:**
+ *       - promedio_docente = SUM(puntajes) / total_respuestas
+ *       - adjusted = (v/(v+m))*promedio_docente + (m/(v+m))*global_avg, donde v = total_respuestas
+ *       - score_rank = adjusted * factor_participacion * factor_confianza
+ *       - factor_confianza = min(1, total_respuestas / m)
  *     tags: [Metric]
  *     parameters:
  *       - in: query
@@ -676,11 +711,15 @@
  *         schema:
  *           type: integer
  *       - in: query
+ *         name: periodo
+ *         schema:
+ *           type: string
+ *       - in: query
  *         name: sede
  *         schema:
  *           type: string
  *       - in: query
- *         name: periodo
+ *         name: facultad
  *         schema:
  *           type: string
  *       - in: query
@@ -710,14 +749,92 @@
  *                     properties:
  *                       docente:
  *                         type: string
- *                       avg:
+ *                       nombre_docente:
+ *                         type: string
+ *                         nullable: true
+ *                       score_rank:
+ *                         type: number
+ *                       promedio_docente:
+ *                         type: number
+ *                       promedio_evaluacion:
  *                         type: number
  *                       adjusted:
  *                         type: number
- *                       realizados:
+ *                       total_respuestas:
+ *                         type: integer
+ *                       participacion:
+ *                         type: number
+ *                       respuestas_unicas:
  *                         type: integer
  *                       universo:
  *                         type: integer
+ *                       desviacion_estandar:
+ *                         type: number
+ *                         nullable: true
+ *                       comentarios:
+ *                         type: object
+ *                         properties:
+ *                           cmt_gen:
+ *                             type: integer
+ *                           cmt:
+ *                             type: integer
+ *                           total:
+ *                             type: integer
+ *                       factores:
+ *                         type: object
+ *                         properties:
+ *                           v:
+ *                             type: integer
+ *                           m:
+ *                             type: number
+ *                           global_avg:
+ *                             type: number
+ *                           participacion_promedio:
+ *                             type: number
+ *                           factor_participacion:
+ *                             type: number
+ *                           factor_confianza:
+ *                             type: number
+ *                       calculo:
+ *                         type: object
+ *                         properties:
+ *                           promedio_docente:
+ *                             type: object
+ *                             properties:
+ *                               suma_puntajes:
+ *                                 type: number
+ *                               total_respuestas:
+ *                                 type: integer
+ *                               formula:
+ *                                 type: string
+ *                           adjusted:
+ *                             type: object
+ *                             properties:
+ *                               formula:
+ *                                 type: string
+ *                           score_rank:
+ *                             type: object
+ *                             properties:
+ *                               formula:
+ *                                 type: string
+ *                       sin_respuestas:
+ *                         type: boolean
+ *                         description: Presente y true cuando el docente no tiene respuestas y se envía en bloque final con score 0.
+ *                 meta:
+ *                   type: object
+ *                   properties:
+ *                     m:
+ *                       type: number
+ *                     global_avg:
+ *                       type: number
+ *                     participacion_promedio:
+ *                       type: number
+ *                     total_docentes:
+ *                       type: integer
+ *                     docentes_con_respuestas:
+ *                       type: integer
+ *                     docentes_sin_respuestas:
+ *                       type: integer
  */
 
 /**
@@ -781,15 +898,20 @@
  *         description: Orden de clasificación (ascendente o descendente). Solo aplica cuando no se especifica docente.
  *         example: "desc"
  *       - in: query
+ *         name: periodo
+ *         schema:
+ *           type: string
+ *         description: Filtrar por período
+ *       - in: query
  *         name: sede
  *         schema:
  *           type: string
  *         description: Filtrar por sede
  *       - in: query
- *         name: periodo
+ *         name: facultad
  *         schema:
  *           type: string
- *         description: Filtrar por período
+ *         description: Filtrar por facultad
  *       - in: query
  *         name: programa
  *         schema:
@@ -811,79 +933,167 @@
  *         content:
  *           application/json:
  *             schema:
- *               oneOf:
- *                 - type: object
- *                   description: Cuando se especifica docente (respuesta simple)
- *                   properties:
- *                     docente:
- *                       type: string
- *                     nombre_docente:
- *                       type: string
- *                     promedio_general:
- *                       type: number
- *                     desviacion_general:
- *                       type: number
- *                     total_evaluaciones:
- *                       type: integer
- *                     total_realizadas:
- *                       type: integer
- *                     total_pendientes:
- *                       type: integer
- *                     total_evaluaciones_registradas:
- *                       type: integer
- *                     total_estudiantes_registrados:
- *                       type: integer
- *                     total_aspectos:
- *                       type: integer
- *                     porcentaje_cumplimiento:
- *                       type: number
- *                     suma:
- *                       type: number
- *                 - type: object
- *                   description: Cuando no se especifica docente (respuesta paginada)
- *                   properties:
- *                     data:
- *                       type: array
- *                       items:
- *                         type: object
- *                         properties:
- *                           docente:
- *                             type: string
- *                           nombre_docente:
- *                             type: string
- *                           promedio_general:
- *                             type: number
- *                           desviacion_general:
- *                             type: number
- *                           total_evaluaciones:
- *                             type: integer
- *                           total_realizadas:
- *                             type: integer
- *                           total_pendientes:
- *                             type: integer
- *                           total_evaluaciones_registradas:
- *                             type: integer
- *                           total_estudiantes_registrados:
- *                             type: integer
- *                           total_aspectos:
- *                             type: integer
- *                           porcentaje_cumplimiento:
- *                             type: number
- *                           suma:
- *                             type: number
- *                     pagination:
- *                       type: object
+ *               type: object
+ *               properties:
+ *                 success:
+ *                   type: boolean
+ *                 message:
+ *                   type: string
+ *                 data:
+ *                   oneOf:
+ *                     - type: object
+ *                       description: Cuando se especifica docente (respuesta simple)
  *                       properties:
- *                         page:
+ *                         docente:
+ *                           type: string
+ *                         nombre_docente:
+ *                           type: string
+ *                         total_evaluaciones:
  *                           type: integer
- *                           example: 1
- *                         limit:
+ *                         total_realizadas:
  *                           type: integer
- *                           example: 10
- *                         total:
+ *                         total_pendientes:
  *                           type: integer
- *                           example: 25
- *                         pages:
+ *                         total_evaluaciones_registradas:
  *                           type: integer
- *                           example: 3
+ *                         total_estudiantes_registrados:
+ *                           type: integer
+ *                         porcentaje_cumplimiento:
+ *                           type: number
+ *                         eval:
+ *                           type: object
+ *                           properties:
+ *                             total_respuestas:
+ *                               type: integer
+ *                               nullable: true
+ *                             total_cmt:
+ *                               type: integer
+ *                               nullable: true
+ *                             total_cmt_gen:
+ *                               type: integer
+ *                               nullable: true
+ *                             suma_cmt:
+ *                               type: integer
+ *                               nullable: true
+ *                             nota_final_ponderada:
+ *                               type: number
+ *                               nullable: true
+ *                     - type: object
+ *                       description: Cuando no se especifica docente (respuesta paginada)
+ *                       properties:
+ *                         data:
+ *                           type: array
+ *                           items:
+ *                             type: object
+ *                             properties:
+ *                               docente:
+ *                                 type: string
+ *                               nombre_docente:
+ *                                 type: string
+ *                               total_evaluaciones:
+ *                                 type: integer
+ *                               total_realizadas:
+ *                                 type: integer
+ *                               total_pendientes:
+ *                                 type: integer
+ *                               total_evaluaciones_registradas:
+ *                                 type: integer
+ *                               total_estudiantes_registrados:
+ *                                 type: integer
+ *                               porcentaje_cumplimiento:
+ *                                 type: number
+ *                               eval:
+ *                                 type: object
+ *                                 properties:
+ *                                   total_respuestas:
+ *                                     type: integer
+ *                                     nullable: true
+ *                                   total_cmt:
+ *                                     type: integer
+ *                                     nullable: true
+ *                                   total_cmt_gen:
+ *                                     type: integer
+ *                                     nullable: true
+ *                                   suma_cmt:
+ *                                     type: integer
+ *                                     nullable: true
+ *                                   nota_final_ponderada:
+ *                                     type: number
+ *                                     nullable: true
+ *                         pagination:
+ *                           type: object
+ *                           properties:
+ *                             page:
+ *                               type: integer
+ *                               example: 1
+ *                             limit:
+ *                               type: integer
+ *                               example: 10
+ *                             total:
+ *                               type: integer
+ *                               example: 42
+ *                             pages:
+ *                               type: integer
+ *                               example: 5
+ *             examples:
+ *               sinDocente:
+ *                 summary: Respuesta paginada sin parámetro docente
+ *                 value:
+ *                   success: true
+ *                   message: Estadísticas del dashboard obtenidas con éxito
+ *                   data:
+ *                     data:
+ *                       - docente: "DOC-0001"
+ *                         nombre_docente: "MARIA FERNANDA RUIZ"
+ *                         total_evaluaciones: 120
+ *                         total_realizadas: 34
+ *                         total_pendientes: 86
+ *                         total_evaluaciones_registradas: 34
+ *                         total_estudiantes_registrados: 34
+ *                         porcentaje_cumplimiento: 28.33
+ *                         eval:
+ *                           total_respuestas: 136
+ *                           total_cmt: 12
+ *                           total_cmt_gen: 3
+ *                           suma_cmt: 15
+ *                           nota_final_ponderada: 4.12
+ *                       - docente: "DOC-0002"
+ *                         nombre_docente: "CARLOS ANDRES PEREZ"
+ *                         total_evaluaciones: 80
+ *                         total_realizadas: 0
+ *                         total_pendientes: 80
+ *                         total_evaluaciones_registradas: 0
+ *                         total_estudiantes_registrados: 0
+ *                         porcentaje_cumplimiento: 0
+ *                         eval:
+ *                           total_respuestas: null
+ *                           total_cmt: null
+ *                           total_cmt_gen: null
+ *                           suma_cmt: null
+ *                           nota_final_ponderada: null
+ *                     pagination:
+ *                       page: 1
+ *                       limit: 10
+ *                       total: 42
+ *                       pages: 5
+ *               conDocente:
+ *                 summary: Respuesta para un docente específico
+ *                 value:
+ *                   success: true
+ *                   message: Estadísticas del dashboard obtenidas con éxito
+ *                   data:
+ *                     docente: "DOC-0001"
+ *                     nombre_docente: "MARIA FERNANDA RUIZ"
+ *                     total_evaluaciones: 120
+ *                     total_realizadas: 34
+ *                     total_pendientes: 86
+ *                     total_evaluaciones_registradas: 34
+ *                     total_estudiantes_registrados: 34
+ *                     porcentaje_cumplimiento: 28.33
+ *                     eval:
+ *                       total_respuestas: 136
+ *                       total_cmt: 12
+ *                       total_cmt_gen: 3
+ *                       suma_cmt: 15
+ *                       nota_final_ponderada: 4.12
  */

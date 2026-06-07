@@ -15,6 +15,7 @@ export interface MetricFilters {
   cfg_t: number;
   sede?: string;
   periodo?: string;
+  facultad?: string;
   programa?: string;
   semestre?: string;
   grupo?: string;
@@ -329,6 +330,7 @@ const buildMetricParams = (
   if (filters.sortOrder) params.append('sortOrder', filters.sortOrder);
   if (filters.sede) params.append('sede', filters.sede);
   if (filters.periodo) params.append('periodo', filters.periodo);
+  if (filters.facultad) params.append('facultad', filters.facultad);
   if (filters.programa) params.append('programa', filters.programa);
   if (filters.semestre) params.append('semestre', filters.semestre);
   if (filters.grupo) params.append('grupo', filters.grupo);
@@ -835,19 +837,22 @@ export const metricService = {
    * Si se especifica codigo_materia, solo analiza esa materia.
    * Si no, analiza TODAS las materias por separado.
    */
-  analyzeComments: async (docente: string, filters: DocenteMetricFilters): Promise<CommentsAnalysisResponse> => {
+  analyzeComments: async (docente: string | undefined | null, filters: DocenteMetricFilters): Promise<CommentsAnalysisResponse> => {
     const params = new URLSearchParams();
     params.append('cfg_t', filters.cfg_t.toString());
-    
+    if (docente) params.append('docente', docente);
+
     if (filters.codigo_materia) params.append('codigo_materia', filters.codigo_materia);
     if (filters.sede) params.append('sede', filters.sede);
     if (filters.periodo) params.append('periodo', filters.periodo);
+    if (filters.facultad) params.append('facultad', filters.facultad);
     if (filters.programa) params.append('programa', filters.programa);
     if (filters.semestre) params.append('semestre', filters.semestre);
     if (filters.grupo) params.append('grupo', filters.grupo);
 
     return httpClient.get<CommentsAnalysisResponse>(
-      `/metric/evaluations/docente/${docente}/comments/analysis?${params.toString()}`
+      `/metric/evaluations/comments/analysis?${params.toString()}`,
+      { timeout: 600_000 } // 10 min — el análisis IA puede tardar varios minutos
     );
   },
 
@@ -855,19 +860,22 @@ export const metricService = {
    * Generar y descargar reporte DOCX del docente
    * Retorna un Blob que se puede usar para descargar el archivo
    */
-  downloadDocenteReport: async (docente: string, filters: DocenteMetricFilters): Promise<Blob> => {
+  downloadDocenteReport: async (docente: string | undefined | null, filters: DocenteMetricFilters & { ai_mode?: 'none' | 'cached' }): Promise<Blob> => {
     const params = new URLSearchParams();
     params.append('cfg_t', filters.cfg_t.toString());
-    
+    if (docente) params.append('docente', docente);
+
     if (filters.codigo_materia) params.append('codigo_materia', filters.codigo_materia);
     if (filters.sede) params.append('sede', filters.sede);
     if (filters.periodo) params.append('periodo', filters.periodo);
+    if (filters.facultad) params.append('facultad', filters.facultad);
     if (filters.programa) params.append('programa', filters.programa);
     if (filters.semestre) params.append('semestre', filters.semestre);
     if (filters.grupo) params.append('grupo', filters.grupo);
+    if (filters.ai_mode) params.append('ai_mode', filters.ai_mode);
 
     const response = await fetch(
-      `${httpClient['baseURL']}/metric/evaluations/docente/${docente}/report.docx?${params.toString()}`,
+      `${httpClient['baseURL']}/metric/evaluations/docente/report.docx?${params.toString()}`,
       {
         method: 'GET',
         headers: {
@@ -884,47 +892,20 @@ export const metricService = {
   },
 
   /**
-   * Reporte por programa: todos los docentes con métricas + AI cacheado + rankings
-   */
-  getReportePrograma: async (filters: MetricFilters): Promise<ReporteProgramaResponse> => {
-    const params = buildMetricParams(filters);
-    const response = await httpClient.get(`/metric/evaluations/reporte/programa?${params.toString()}`);
-    return (response as { data?: ReporteProgramaResponse }).data ?? (response as ReporteProgramaResponse);
-  },
-
-  /**
-   * Reporte consolidado: programas agrupados por sede con top/bottom docentes
-   */
-  getReporteConsolidado: async (filters: MetricFilters): Promise<ReporteConsolidadoResponse> => {
-    const params = buildMetricParams(filters);
-    const response = await httpClient.get(`/metric/evaluations/reporte/consolidado?${params.toString()}`);
-    return (response as { data?: ReporteConsolidadoResponse }).data ?? (response as ReporteConsolidadoResponse);
-  },
-
-  /**
-   * Reporte institucional: todas las sedes con métricas + rankings globales
-   */
-  getReporteInstitucional: async (filters: MetricFilters): Promise<ReporteInstitucionalResponse> => {
-    const params = buildMetricParams(filters);
-    const response = await httpClient.get(`/metric/evaluations/reporte/institucional?${params.toString()}`);
-    return (response as { data?: ReporteInstitucionalResponse }).data ?? (response as ReporteInstitucionalResponse);
-  },
-
-  /**
    * Helper: Descargar reporte DOCX automáticamente
    */
   downloadDocenteReportToFile: async (
-    docente: string,
-    filters: DocenteMetricFilters,
+    docente: string | undefined | null,
+    filters: DocenteMetricFilters & { ai_mode?: 'none' | 'cached' },
     filename?: string
   ): Promise<void> => {
     const blob = await metricService.downloadDocenteReport(docente, filters);
-    
+
     // Crear elemento <a> temporal para descargar
     const url = window.URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = filename || `reporte_docente_${docente}_${Date.now()}.docx`;
+    a.download = filename || `reporte_docente_${docente ?? 'grupo'}_${Date.now()}.docx`;
     document.body.appendChild(a);
     a.click();
     
@@ -933,62 +914,6 @@ export const metricService = {
     document.body.removeChild(a);
   },
 };
-
-// ========================
-// REPORT TYPES
-// ========================
-
-export interface DocenteConAI extends DocenteGeneralMetrics {
-  ai_analisis: {
-    conclusion_gen: string | null;
-    fortalezas: string[];
-    debilidades: string[];
-    tiene_analisis: boolean;
-  };
-}
-
-export interface ReporteProgramaResponse {
-  programa: string;
-  total_docentes: number;
-  docentes: DocenteConAI[];
-  aspectos: DocenteAspectosMetrics;
-  rankings: {
-    mejores_docentes: DocenteConAI[];
-    docentes_con_mejora: DocenteConAI[];
-  };
-}
-
-export interface ProgramaConDocentes extends ProgramaSummary {
-  promedio_programa: number | null;
-  total_docentes: number;
-  docentes: DocenteConAI[];
-  mejores_docentes: DocenteConAI[];
-  docentes_con_mejora: DocenteConAI[];
-}
-
-export interface ReporteConsolidadoResponse {
-  sede: string;
-  programas: ProgramaConDocentes[];
-}
-
-export interface SedeData {
-  sede: string;
-  promedio_sede: number | null;
-  total_docentes: number;
-  total_programas: number;
-  programas: ProgramaSummary[];
-  mejores_docentes: DocenteConAI[];
-  docentes_con_mejora: DocenteConAI[];
-}
-
-export interface ReporteInstitucionalResponse {
-  sedes: SedeData[];
-  total_programas: number;
-  total_docentes: number;
-  aspectos: DocenteAspectosMetrics;
-  mejores_docentes_institucional: DocenteGeneralMetrics[];
-  docentes_con_mejora_institucional: DocenteGeneralMetrics[];
-}
 
 // ========================
 // EXPORTS

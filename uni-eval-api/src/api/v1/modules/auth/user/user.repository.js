@@ -8,14 +8,25 @@ class UserRepository {
   findMateriasByEstudiante(ID_ESTUDIANTE) {
     return this.model.findMany({
       where: { ID_ESTUDIANTE },
-      orderBy: { PERIODO: 'asc' }
+      orderBy: { ID_PERIODO: 'asc' }
     });
   }
 
   findMateriasByDocente(ID_DOCENTE) {
     return this.model.findMany({
       where: { ID_DOCENTE },
-      orderBy: { PERIODO: 'asc' }
+      orderBy: { ID_PERIODO: 'asc' }
+    });
+  }
+
+  findMateriasByCodigos(codigos) {
+    if (!codigos || codigos.length === 0) return [];
+
+    return this.model.findMany({
+      where: {
+        COD_ASIGNATURA: { in: codigos }
+      },
+      orderBy: { ID_PERIODO: 'asc' }
     });
   }
 }

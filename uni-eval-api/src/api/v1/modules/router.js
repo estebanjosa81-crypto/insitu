@@ -37,26 +37,28 @@ router.use('/eval', require('../modules/app/eval/eval.router'));
 router.use('/eval', evalModule.router);
 
 // Rol
-const { rol, user_rol, prog, user_prog } = require('./auth/rol/rol.crud');
+const { rol, user_rol, user_prog } = require('./auth/rol/rol.crud');
 const rolCustomRouter = require('./auth/rol/rol.router');
 const userRolCustomRouter = require('./auth/rol/user-rol/user-rol.router');
 const userProgCustomRouter = require('./auth/rol/user-prog/user-prog.router');
 router.use('/rol', rolCustomRouter, rol.router);
 router.use('/user/rol', userRolCustomRouter, user_rol.router);
-router.use('/prog', prog.router);
 router.use('/user/prog', userProgCustomRouter, user_prog.router);
 
 // Bulk configuration routes (cfg_a/cfg_e)
 const bulkCfg = require('@common/bulk-cfg/bulk-cfg').router;
 router.use('/', bulkCfg);
 
+// IA: catálogos (ai_provider, ai_model) + gestión de keys de usuario
+const { aiProvider, aiModel } = require('./ai/ai-key/ai-key.crud');
+router.use('/ai', require('./ai/ai-key/ai-key.router'));
+router.use('/ai/provider', aiProvider.router);
+router.use('/ai/model',    aiModel.router);
+
 // Métricas
 router.use('/metric', require('./metric/metric.router'));
 
 // Filtros
 router.use('/filter', require('./filter/filter.router'));
-
-// AI Config
-router.use('/ai/config', require('./ai/ai-config.router'));
 
 module.exports = { router };

@@ -25,6 +25,7 @@ import DocentesCumplimientoBarChart from "./components/DocentesCumplimientoBarCh
 import { metricService } from "@/src/api/services/metric/metric.service"
 import type { DocenteGeneralMetrics } from "@/src/api/services/metric/metric.service"
 import type { FiltrosState } from "../types"
+import { useFiltros } from "../context/FiltrosContext"
 
 const logger = {
   debug: (module: string, message: string, data?: unknown) => {
@@ -38,14 +39,7 @@ const logger = {
 }
 
 export default function DocenteAdminPage() {
-  const [filtros, setFiltros] = useState<FiltrosState>({
-    configuracionSeleccionada: null,
-    semestreSeleccionado: '',
-    periodoSeleccionado: '',
-    programaSeleccionado: '',
-    grupoSeleccionado: '',
-    sedeSeleccionada: '',
-  });
+  const { filtros, setFiltros, limpiarFiltros } = useFiltros();
 
   const [docentes, setDocentes] = useState<DocenteGeneralMetrics[]>([]);
   const [pagination, setPagination] = useState({
@@ -71,6 +65,7 @@ export default function DocenteAdminPage() {
         include_eval: false,
         sede: filtros.sedeSeleccionada || undefined,
         periodo: filtros.periodoSeleccionado || undefined,
+        facultad: filtros.facultadSeleccionada || undefined,
         programa: filtros.programaSeleccionado || undefined,
         semestre: filtros.semestreSeleccionado || undefined,
         grupo: filtros.grupoSeleccionado || undefined,
@@ -88,6 +83,7 @@ export default function DocenteAdminPage() {
     filtros.configuracionSeleccionada,
     filtros.sedeSeleccionada,
     filtros.periodoSeleccionado,
+    filtros.facultadSeleccionada,
     filtros.programaSeleccionado,
     filtros.semestreSeleccionado,
     filtros.grupoSeleccionado,
@@ -110,19 +106,12 @@ export default function DocenteAdminPage() {
   const handleFiltrosChange = useCallback((nuevosFiltros: FiltrosState) => {
     setFiltros(nuevosFiltros);
     setSearchTerm('');
-  }, []);
+  }, [setFiltros]);
 
   const handleLimpiarFiltros = useCallback(() => {
-    setFiltros({
-      configuracionSeleccionada: null,
-      semestreSeleccionado: '',
-      periodoSeleccionado: '',
-      programaSeleccionado: '',
-      grupoSeleccionado: '',
-      sedeSeleccionada: '',
-    });
+    limpiarFiltros();
     setSearchTerm('');
-  }, []);
+  }, [limpiarFiltros]);
 
   const handleSearch = useCallback((term: string) => {
     setSearchTerm(term);

@@ -141,9 +141,15 @@ export const getAllFilters = getAllFiltersLocal;
  *                     type: string
  *                   example: [ "SEDE A", "SEDE B", "SEDE C" ]
  */
-export const getSedes = async (): Promise<SingleFilterResponse<string[]>> => {
+export const getSedes = async (
+  periodo?: string
+): Promise<SingleFilterResponse<string[]>> => {
   try {
-    const response = await httpClient.get('/filter/sedes');
+    const params = new URLSearchParams();
+    if (periodo) params.append('periodo', periodo);
+    const queryString = params.toString();
+    const url = queryString ? `/filter/sedes?${queryString}` : '/filter/sedes';
+    const response = await httpClient.get(url);
     return response;
   } catch (error) {
     throw new Error('Error al obtener sedes');
@@ -245,17 +251,15 @@ export const getPeriodos = async (
  *                   example: [ "Ingeniería de Sistemas", "Medicina", "Derecho" ]
  */
 export const getProgramas = async (
+  periodo?: string,
   sede?: string,
-  periodo?: string
+  facultad?: string
 ): Promise<SingleFilterResponse<string[]>> => {
   try {
     const params = new URLSearchParams();
-    if (sede) {
-      params.append('sede', sede);
-    }
-    if (periodo) {
-      params.append('periodo', periodo);
-    }
+    if (periodo) params.append('periodo', periodo);
+    if (sede) params.append('sede', sede);
+    if (facultad) params.append('facultad', facultad);
     const queryString = params.toString();
     const url = queryString ? `/filter/programas?${queryString}` : '/filter/programas';
     const response = await httpClient.get(url);
@@ -315,21 +319,17 @@ export const getProgramas = async (
  *                   example: [ "1", "2", "3", "4", "5", "6", "7", "8", "9", "10" ]
  */
 export const getSemestres = async (
-  sede?: string,
   periodo?: string,
+  sede?: string,
+  facultad?: string,
   programa?: string
 ): Promise<SingleFilterResponse<string[]>> => {
   try {
     const params = new URLSearchParams();
-    if (sede) {
-      params.append('sede', sede);
-    }
-    if (periodo) {
-      params.append('periodo', periodo);
-    }
-    if (programa) {
-      params.append('programa', programa);
-    }
+    if (periodo) params.append('periodo', periodo);
+    if (sede) params.append('sede', sede);
+    if (facultad) params.append('facultad', facultad);
+    if (programa) params.append('programa', programa);
     const queryString = params.toString();
     const url = queryString ? `/filter/semestres?${queryString}` : '/filter/semestres';
     const response = await httpClient.get(url);
@@ -396,25 +396,19 @@ export const getSemestres = async (
  *                   example: [ "A", "B", "C", "D" ]
  */
 export const getGrupos = async (
-  sede?: string,
   periodo?: string,
+  sede?: string,
+  facultad?: string,
   programa?: string,
   semestre?: string
 ): Promise<SingleFilterResponse<string[]>> => {
   try {
     const params = new URLSearchParams();
-    if (sede) {
-      params.append('sede', sede);
-    }
-    if (periodo) {
-      params.append('periodo', periodo);
-    }
-    if (programa) {
-      params.append('programa', programa);
-    }
-    if (semestre) {
-      params.append('semestre', semestre);
-    }
+    if (periodo) params.append('periodo', periodo);
+    if (sede) params.append('sede', sede);
+    if (facultad) params.append('facultad', facultad);
+    if (programa) params.append('programa', programa);
+    if (semestre) params.append('semestre', semestre);
     const queryString = params.toString();
     const url = queryString ? `/filter/grupos?${queryString}` : '/filter/grupos';
     const response = await httpClient.get(url);
@@ -424,11 +418,29 @@ export const getGrupos = async (
   }
 };
 
+export const getFacultades = async (
+  sede?: string,
+  periodo?: string
+): Promise<SingleFilterResponse<string[]>> => {
+  try {
+    const params = new URLSearchParams();
+    if (sede) params.append('sede', sede);
+    if (periodo) params.append('periodo', periodo);
+    const queryString = params.toString();
+    const url = queryString ? `/filter/facultades?${queryString}` : '/filter/facultades';
+    const response = await httpClient.get(url);
+    return response;
+  } catch (error) {
+    throw new Error('Error al obtener facultades');
+  }
+};
+
 export const filterService = {
   getAllFiltersLocal,
   getAllFilters,
   getSedes,
   getPeriodos,
+  getFacultades,
   getProgramas,
   getSemestres,
   getGrupos,

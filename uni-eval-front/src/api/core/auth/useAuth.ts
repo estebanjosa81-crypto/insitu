@@ -10,6 +10,7 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import { authService } from '@/src/api';
+import { tokenManager } from '@/src/api/utils/tokenManager';
 import type { User, AppRoleName, AuthorizationContext } from './types';
 import {
   hasGlobalRole,
@@ -39,9 +40,15 @@ export function useAuth(): AuthorizationContext {
       if (currentUser) {
         setUser(currentUser);
         setIsAuthenticated(true);
+        // Reiniciar background refresh si hay sesión activa
+        // (necesario tras page refresh o nueva pestaña)
+        if (tokenManager.canRestoreSession()) {
+          tokenManager.startBackgroundRefresh();
+        }
       } else {
         setUser(null);
         setIsAuthenticated(false);
+        tokenManager.stopBackgroundRefresh();
       }
       setIsLoading(false);
     };

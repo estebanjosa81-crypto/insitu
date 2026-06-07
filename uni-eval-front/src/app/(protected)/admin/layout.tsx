@@ -8,6 +8,7 @@ import { useRequireRole } from '@/src/api/core/auth/useAuth'
 import { APP_ROLE_IDS } from '@/src/api/core/auth/types'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { createModuleLogger } from './lib/logger'
+import { FiltrosProvider } from './context/FiltrosContext'
 
 const logger = createModuleLogger('AdminLayout')
 
@@ -40,6 +41,7 @@ export default function AdminLayout({
 
   return (
     <ErrorBoundary onError={(error) => logger.error('Error en layout admin', error)}>
+      <FiltrosProvider>
       <div className='min-h-screen bg-slate-50 overflow-x-hidden'>
         {/* Sidebar */}
         <AdminSidebar 
@@ -58,6 +60,7 @@ export default function AdminLayout({
           </div>
         </main>
       </div>
+      </FiltrosProvider>
     </ErrorBoundary>
   )
 }

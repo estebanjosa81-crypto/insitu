@@ -18,6 +18,7 @@ export function useFilters(options?: UseFiltersOptions) {
     configuracionSeleccionada: null,
     semestreSeleccionado: '',
     periodoSeleccionado: '',
+    facultadSeleccionada: '',
     programaSeleccionado: '',
     grupoSeleccionado: '',
     sedeSeleccionada: '',
@@ -89,6 +90,7 @@ export function useFilters(options?: UseFiltersOptions) {
       cfg_t: filtros.configuracionSeleccionada,
       semestre: filtros.semestreSeleccionado || undefined,
       periodo: filtros.periodoSeleccionado || undefined,
+      facultad: filtros.facultadSeleccionada || undefined,
       programa: filtros.programaSeleccionado || undefined,
       grupo: filtros.grupoSeleccionado || undefined,
       sede: filtros.sedeSeleccionada || undefined

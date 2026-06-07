@@ -74,7 +74,8 @@ export const ADMIN_ROUTES = {
   ROLES: '/admin/roles',
   FORMULARIO: '/admin/formulario',
   INFORMES: '/admin/informes',
-  REPORTES: '/admin/reportes'
+  REPORTES: '/admin/reportes',
+  API_KEYS: '/admin/api-keys',
 } as const
 
 /**

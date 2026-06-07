@@ -179,6 +179,7 @@ export const DialogDocentes: React.FC<DialogDocentesProps> = ({
             configuracionSeleccionada: filters.cfg_t,
             semestreSeleccionado: filters.semestre || '',
             periodoSeleccionado: filters.periodo || '',
+            facultadSeleccionada: '',
             programaSeleccionado: programa,
             grupoSeleccionado: filters.grupo || '',
             sedeSeleccionada: filters.sede || '',

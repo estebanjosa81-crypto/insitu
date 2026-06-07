@@ -1,26 +1,19 @@
-const repo = require('./metric.repository');
+
 const { analyzeFromAggregated } = require('../ai/comment-analysis.service');
-const path = require('path');
-const fs = require('fs');
-const PizZip = require('pizzip');
-const Docxtemplater = require('docxtemplater');
-/**
- * Format a Date or date-like value to YYYY-MM-DD.
- * Falls back to empty string if invalid.
- */
-function formatDate(value) {
-    if (!value) return '';
-    try {
-        const d = new Date(value);
-        if (isNaN(d.getTime())) return '';
-        const yyyy = d.getFullYear();
-        const mm = String(d.getMonth() + 1).padStart(2, '0');
-        const dd = String(d.getDate()).padStart(2, '0');
-        return `${yyyy}-${mm}-${dd}`;
-    } catch {
-        return '';
-    }
-}
+const { resolveProviderForUser } = require('../ai/ai-key/ai-key.service');
+const { runQueue } = require('../ai/analysis.queue');
+const { ChartJSNodeCanvas } = require('chartjs-node-canvas');
+
+// Canvas is created per-call with dynamic height — see buildAspectBarChartImage
+
+const ASPECT_CHART_ORDER = [
+    'Evaluación justa',
+    'Puntualidad y asistencia',
+    'Metodología de enseñanza',
+    'Dominio del tema'
+];
+
+
 /**
  * Format current date-time in America/Bogota timezone.
  * Returns string like YYYY-MM-DD HH:mm:ss (America/Bogota).
@@ -46,6 +39,234 @@ function formatDateTimeBogota(value) {
     return `${date} ${time}`;
 }
 
+function normalizeChartText(value) {
+    return String(value ?? '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .trim();
+}
+
+function toChartNumber(value) {
+    const numberValue = Number(value);
+    if (!Number.isFinite(numberValue)) return null;
+    return Number(numberValue.toFixed(2));
+}
+
+function resolvePromedioForDocx(item) {
+    const candidates = [
+        item?.promedio,
+        item?.eval?.nota_final_ponderada,
+        item?.eval?.promedio_general,
+        item?.promedio_general
+    ];
+
+    for (const candidate of candidates) {
+        const parsed = toChartNumber(candidate);
+        if (parsed != null) return parsed;
+    }
+
+    return 0;
+}
+
+function buildAspectChartBars(aspectos = []) {
+    const safeAspectos = Array.isArray(aspectos) ? aspectos : [];
+    const byName = new Map(
+        safeAspectos.map((item) => [
+            normalizeChartText(item?.nombre ?? item?.aspecto_nombre ?? item?.label),
+            item
+        ])
+    );
+
+    const orderedBars = ASPECT_CHART_ORDER.map((label) => {
+        const source = byName.get(normalizeChartText(label));
+        const value = toChartNumber(source?.promedio ?? source?.promedio_general ?? source?.value);
+        if (value == null) return null;
+        return { label, value };
+    }).filter(Boolean);
+
+    if (orderedBars.length) return orderedBars;
+
+    return safeAspectos
+        .map((item) => ({
+            label: String(item?.nombre ?? item?.aspecto_nombre ?? item?.label ?? '').trim(),
+            value: toChartNumber(item?.promedio ?? item?.promedio_general ?? item?.value)
+        }))
+        .filter((item) => item.label && item.value != null);
+}
+
+// ─── Performance color scale ──────────────────────────────────────────────────
+// Maps a 1-5 score to a fill/border color pair.
+// Excellent → green, acceptable → yellow, poor → red.
+function barColor(value) {
+    if (value >= 4.5) return { bg: 'rgba(21,  128,  61, 0.88)', border: '#15803D' }; // deep green
+    if (value >= 4.0) return { bg: 'rgba(34,  197,  94, 0.85)', border: '#16A34A' }; // green
+    if (value >= 3.5) return { bg: 'rgba(134, 239, 172, 0.82)', border: '#4ADE80' }; // light green
+    if (value >= 3.0) return { bg: 'rgba(234, 179,   8, 0.85)', border: '#CA8A04' }; // amber
+    if (value >= 2.5) return { bg: 'rgba(249, 115,  22, 0.88)', border: '#EA580C' }; // orange
+    if (value >= 2.0) return { bg: 'rgba(239,  68,  68, 0.88)', border: '#DC2626' }; // red
+    return             { bg: 'rgba(185,  28,  28, 0.90)', border: '#991B1B' };       // deep red
+}
+
+// ─── Value label plugin ───────────────────────────────────────────────────────
+const aspectValueLabelsPlugin = {
+    id: 'aspectValueLabels',
+    afterDatasetsDraw(chart) {
+        const { ctx } = chart;
+        const dataset = chart.data.datasets?.[0];
+        if (!dataset) return;
+
+        ctx.save();
+        ctx.font = 'bold 38px Arial';
+        ctx.textBaseline = 'middle';
+
+        chart.getDatasetMeta(0).data.forEach((bar, index) => {
+            const rawValue = dataset.data?.[index];
+            if (rawValue == null) return;
+
+            const numVal = Number(rawValue);
+            const label  = numVal.toFixed(2);
+            const color  = barColor(numVal);
+
+            // Value inside bar if wide enough, outside otherwise
+            const barWidth  = bar.x - chart.scales.x.getPixelForValue(0);
+            const textWidth = ctx.measureText(label).width;
+            if (barWidth > textWidth + 28) {
+                ctx.fillStyle   = '#FFFFFF';
+                ctx.textAlign   = 'right';
+                ctx.fillText(label, bar.x - 16, bar.y);
+            } else {
+                ctx.fillStyle   = color.border;
+                ctx.textAlign   = 'left';
+                ctx.fillText(label, bar.x + 14, bar.y);
+            }
+        });
+
+        ctx.restore();
+    }
+};
+
+// ─── Reference line plugin (score = 3.0) ──────────────────────────────────────
+const thresholdLinePlugin = {
+    id: 'thresholdLine',
+    afterDraw(chart) {
+        const { ctx, scales } = chart;
+        const xPx = scales.x?.getPixelForValue(3.0);
+        if (xPx == null) return;
+
+        const top    = chart.chartArea.top;
+        const bottom = chart.chartArea.bottom;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(xPx, top);
+        ctx.lineTo(xPx, bottom);
+        ctx.strokeStyle = 'rgba(100, 100, 100, 0.40)';
+        ctx.lineWidth   = 2;
+        ctx.setLineDash([8, 6]);
+        ctx.stroke();
+
+        ctx.font        = 'normal 22px Arial';
+        ctx.fillStyle   = '#888888';
+        ctx.textAlign   = 'center';
+        ctx.fillText('Mín. 3.0', xPx, top - 10);
+        ctx.restore();
+    }
+};
+
+// ─── Chart builder ────────────────────────────────────────────────────────────
+async function buildAspectBarChartImage(aspectos = []) {
+    const bars = buildAspectChartBars(aspectos);
+    if (!bars.length) return null;
+
+    const n = bars.length;
+    // Dynamic canvas: narrower width for a more square aspect ratio
+    const BAR_SLOT    = 150;  // px per bar — taller bars, more breathing room
+    const HEADER_H    = 180;  // title + subtitle
+    const FOOTER_H    =  90;  // x-axis ticks + padding
+    const canvasH     = HEADER_H + n * BAR_SLOT + FOOTER_H;
+    const canvasW     = 1200; // narrower → closer to square
+
+    const canvas = new ChartJSNodeCanvas({ width: canvasW, height: canvasH, backgroundColour: 'white' });
+
+    const colors  = bars.map(b => barColor(b.value));
+    const bgList  = colors.map(c => c.bg);
+    const bdrList = colors.map(c => c.border);
+
+    const configuration = {
+        type: 'bar',
+        plugins: [aspectValueLabelsPlugin, thresholdLinePlugin],
+        data: {
+            labels: bars.map(b => b.label),
+            datasets: [{
+                label: 'Promedio',
+                data:             bars.map(b => b.value),
+                backgroundColor:  bgList,
+                borderColor:      bdrList,
+                borderWidth:      1.5,
+                borderRadius:     8,
+                borderSkipped:    false,
+                barThickness:     88,
+                maxBarThickness:  96,
+            }]
+        },
+        options: {
+            responsive:          false,
+            animation:           false,
+            indexAxis:           'y',
+            maintainAspectRatio: false,
+            plugins: {
+                legend: { display: false },
+                title: {
+                    display: true,
+                    text:    'Resultados por aspecto evaluado',
+                    color:   '#1A1A1A',
+                    font:    { size: 38, weight: 'bold', family: 'Arial' },
+                    padding: { top: 22, bottom: 6 },
+                },
+                subtitle: {
+                    display: true,
+                    text:    'Escala 1 – 5  ·  La línea punteada indica la nota mínima aprobatoria (3.0)',
+                    color:   '#888888',
+                    font:    { size: 26, weight: 'normal', family: 'Arial' },
+                    padding: { bottom: 22 },
+                },
+            },
+            scales: {
+                x: {
+                    min: 0,
+                    max: 5,
+                    ticks: {
+                        stepSize:  1,
+                        color:     '#555555',
+                        font:      { size: 26, family: 'Arial' },
+                        callback:  v => v.toFixed(0),
+                    },
+                    grid: {
+                        color:     'rgba(200, 200, 200, 0.35)',
+                        lineWidth: 1,
+                    },
+                    border: { color: '#CCCCCC' },
+                },
+                y: {
+                    ticks: {
+                        color:     '#1A1A1A',
+                        font:      { size: 32, weight: 'bold', family: 'Arial' },
+                        padding:   14,
+                    },
+                    grid:   { display: false },
+                    border: { display: false },
+                },
+            },
+            layout: {
+                padding: { top: 36, right: 140, bottom: 28, left: 16 },
+            },
+        }
+    };
+
+    return canvas.renderToDataURL(configuration);
+}
+
 async function evaluationSummary(query) {
 	return repo.getEvaluationSummary(query);
 }
@@ -56,10 +277,94 @@ async function evaluationSummaryByProgram(query) {
 
 async function docenteStats(query, search, sort) {
 	const { page, limit, ...filterQuery } = query;
+	const includeEval = String(filterQuery.include_eval ?? 'false').toLowerCase() === 'true';
 	if (!filterQuery.docente) {
-		return repo.getAllDocentesStats({ ...filterQuery, page: parseInt(page) || 1, limit: parseInt(limit) || 10 }, search, sort);
+        const allDocentes = await repo.getAllDocentesStats(
+            { ...filterQuery, page: parseInt(page) || 1, limit: parseInt(limit) || 10 },
+            search,
+            sort
+        );
+
+        const data = includeEval
+            ? await Promise.all((allDocentes?.data || []).map(async (item) => {
+                const aspectData = await repo.getDocenteAspectMetrics({
+                    cfg_t: filterQuery.cfg_t,
+                    docente: item?.docente,
+                    sede: filterQuery.sede,
+                    periodo: filterQuery.periodo,
+                    programa: filterQuery.programa,
+                    semestre: filterQuery.semestre,
+                    grupo: filterQuery.grupo
+                });
+
+                return {
+                    docente: item?.docente,
+                    nombre_docente: item?.nombre_docente,
+                    total_evaluaciones: item?.total_evaluaciones ?? 0,
+                    total_realizadas: item?.total_realizadas ?? 0,
+                    total_pendientes: item?.total_pendientes ?? 0,
+                    total_evaluaciones_registradas: item?.total_evaluaciones_registradas ?? 0,
+                    total_estudiantes_registrados: item?.total_estudiantes_registrados ?? 0,
+                    porcentaje_cumplimiento: item?.porcentaje_cumplimiento != null
+                        ? Number(Number(item.porcentaje_cumplimiento).toFixed(2))
+                        : 0,
+                    eval: {
+                        total_respuestas: aspectData?.evaluacion_estudiantes?.total_respuestas ?? null,
+                        total_cmt: aspectData?.evaluacion_estudiantes?.total_cmt ?? null,
+                        total_cmt_gen: aspectData?.evaluacion_estudiantes?.total_cmt_gen ?? null,
+                        suma_cmt: aspectData?.evaluacion_estudiantes?.suma_cmt ?? null,
+                        nota_final_ponderada: aspectData?.resultado_final?.nota_final_ponderada ?? null
+                    }
+                };
+            }))
+            : (allDocentes?.data || []).map((item) => ({
+                docente: item?.docente,
+                nombre_docente: item?.nombre_docente,
+                total_evaluaciones: item?.total_evaluaciones ?? 0,
+                total_realizadas: item?.total_realizadas ?? 0,
+                total_pendientes: item?.total_pendientes ?? 0,
+                total_evaluaciones_registradas: item?.total_evaluaciones_registradas ?? 0,
+                total_estudiantes_registrados: item?.total_estudiantes_registrados ?? 0,
+                porcentaje_cumplimiento: item?.porcentaje_cumplimiento != null
+                    ? Number(Number(item.porcentaje_cumplimiento).toFixed(2))
+                    : 0
+            }));
+
+        return {
+            data,
+            pagination: allDocentes?.pagination
+        };
 	}
-	return repo.getDocenteStats(filterQuery);
+    const baseStats = await repo.getDocenteStats(filterQuery);
+    const aspectData = await repo.getDocenteAspectMetrics({
+        cfg_t: filterQuery.cfg_t,
+        docente: filterQuery.docente,
+        sede: filterQuery.sede,
+        periodo: filterQuery.periodo,
+        programa: filterQuery.programa,
+        semestre: filterQuery.semestre,
+        grupo: filterQuery.grupo
+    });
+
+    return {
+        docente: baseStats?.docente,
+        nombre_docente: baseStats?.nombre_docente,
+        total_evaluaciones: baseStats?.total_evaluaciones ?? 0,
+        total_realizadas: baseStats?.total_realizadas ?? 0,
+        total_pendientes: baseStats?.total_pendientes ?? 0,
+        total_evaluaciones_registradas: baseStats?.total_evaluaciones_registradas ?? 0,
+        total_estudiantes_registrados: baseStats?.total_estudiantes_registrados ?? 0,
+        porcentaje_cumplimiento: baseStats?.porcentaje_cumplimiento != null
+            ? Number(Number(baseStats.porcentaje_cumplimiento).toFixed(2))
+            : 0,
+        eval: {
+            total_respuestas: aspectData?.evaluacion_estudiantes?.total_respuestas ?? null,
+            total_cmt: aspectData?.evaluacion_estudiantes?.total_cmt ?? null,
+            total_cmt_gen: aspectData?.evaluacion_estudiantes?.total_cmt_gen ?? null,
+            suma_cmt: aspectData?.evaluacion_estudiantes?.suma_cmt ?? null,
+            nota_final_ponderada: aspectData?.resultado_final?.nota_final_ponderada ?? null
+        }
+    };
 }
 
 async function ranking(query) {
@@ -70,8 +375,66 @@ async function docenteAspectMetrics(query) {
     return repo.getDocenteAspectMetrics(query);
 }
 
+const repo = require('./metric.repository');
 async function docenteMateriaMetrics(query) {
-    return repo.getDocenteMateriaMetrics(query);
+    const materiasStats = await repo.getDocenteMateriaMetrics(query);
+    const cfg_t = query.cfg_t;
+    const docente = query.docente;
+    const materias = await Promise.all((materiasStats?.materias || []).map(async m => {
+        const aspectData = await repo.getDocenteAspectMetrics({ cfg_t, docente, codigo_materia: m.codigo_materia });
+        const materiaObj = {
+            codigo_materia: String(m.codigo_materia || ''),
+            nombre_materia: m.nombre_materia || String(m.codigo_materia || ''),
+            nom_programa: m.nom_programa,
+            semestre: m.semestre,
+            total_evaluaciones: m.total_evaluaciones,
+            total_realizadas: m.total_realizadas,
+            total_pendientes: m.total_pendientes,
+            total_evaluaciones_registradas: m.total_evaluaciones_registradas,
+            total_estudiantes_registrados: m.total_estudiantes_registrados,
+            porcentaje_cumplimiento: m.porcentaje_cumplimiento != null ? Number(m.porcentaje_cumplimiento.toFixed(2)) : m.porcentaje_cumplimiento,
+            eval: {
+                total_respuestas: aspectData?.evaluacion_estudiantes?.total_respuestas ?? null,
+                total_cmt: aspectData?.evaluacion_estudiantes?.total_cmt ?? null,
+                total_cmt_gen: aspectData?.evaluacion_estudiantes?.total_cmt_gen ?? null,
+                suma_cmt: aspectData?.evaluacion_estudiantes?.suma_cmt ?? null,
+                nota_final_ponderada: aspectData?.resultado_final?.nota_final_ponderada ?? null
+            }
+        };
+        if (m.grupo) {
+            materiaObj.grupo = m.grupo;
+        }
+        if (m.grupos) {
+            materiaObj.grupos = await Promise.all(m.grupos.map(async g => {
+                const aspectDataGrupo = await repo.getDocenteAspectMetrics({ cfg_t, docente, codigo_materia: m.codigo_materia, grupo: g.grupo });
+                const {
+                    suma,
+                    promedio_general,
+                    desviacion_general,
+                    total_aspectos,
+                    nota_final_ponderada, 
+                    ...rest
+                } = g;
+                return {
+                    ...rest,
+                    porcentaje_cumplimiento: g.porcentaje_cumplimiento != null ? Number(g.porcentaje_cumplimiento.toFixed(2)) : g.porcentaje_cumplimiento,
+                    eval: {
+                        total_respuestas: aspectDataGrupo?.evaluacion_estudiantes?.total_respuestas ?? null,
+                        total_cmt: aspectDataGrupo?.evaluacion_estudiantes?.total_cmt ?? null,
+                        total_cmt_gen: aspectDataGrupo?.evaluacion_estudiantes?.total_cmt_gen ?? null,
+                        suma_cmt: aspectDataGrupo?.evaluacion_estudiantes?.suma_cmt ?? null,
+                        nota_final_ponderada: aspectDataGrupo?.resultado_final?.nota_final_ponderada ?? null
+                    }
+                };
+            }));
+        }
+        return materiaObj;
+    }));
+    return {
+        docente: materiasStats?.docente,
+        nombre_docente: materiasStats?.nombre_docente,
+        materias
+    };
 }
 
 async function docenteMateriaCompletion(query) {
@@ -107,792 +470,415 @@ async function docenteComments(query) {
     return metricsData;
 }
 
-function parseJsonSafe(text, fallback = {}) {
-    if (text == null) return fallback;
-    if (typeof text === 'object') return text; // Already parsed JSON from Prisma
-    if (typeof text !== 'string') return fallback;
-    try { return JSON.parse(text); } catch {}
-    const match = text.match(/[\[{][\s\S]*[\]}]/);
-    if (match) {
-        try { return JSON.parse(match[0]); } catch {}
-    }
-    return fallback;
+
+
+/**
+ * Elimina registros previos de cmt_ai para la combinación exacta de docente+materia+contexto.
+ * Incluye los filtros opcionales de contexto (periodo, sede, programa, semestre)
+ * para no borrar análisis de otros contextos del mismo docente/materia.
+ */
+async function deleteCmtAiForDocente(prisma, { cfgId, docente, codigo_materia, periodo, sede, facultad, programa, semestre }) {
+    const where = {
+        cfg_t_id:       cfgId,
+        docente:        String(docente),
+        codigo_materia: String(codigo_materia),
+    };
+    if (periodo)  where.periodo  = periodo;
+    if (sede)     where.sede     = sede;
+    if (facultad) where.facultad = facultad;
+    if (programa) where.programa = programa;
+    if (semestre) where.semestre = semestre;
+
+    await prisma.cmt_ai.deleteMany({ where });
 }
 
-function hasTextComments(data) {
-    const general = Array.isArray(data?.cmt_gen) ? data.cmt_gen : [];
-    const hasGeneral = general.some((c) => String(c || '').trim().length > 0);
-    if (hasGeneral) return true;
-
-    const aspectos = Array.isArray(data?.aspectos) ? data.aspectos : [];
-    return aspectos.some((asp) => {
-        const comments = Array.isArray(asp?.cmt) ? asp.cmt : [];
-        return comments.some((c) => String(c || '').trim().length > 0);
-    });
-}
-
-async function mapWithConcurrency(items, concurrency, mapper) {
-    if (!Array.isArray(items) || !items.length) return [];
-    const limit = Math.max(1, Number(concurrency) || 1);
-    const results = new Array(items.length);
-    let current = 0;
-
-    async function worker() {
-        while (true) {
-            const idx = current;
-            current += 1;
-            if (idx >= items.length) return;
-            results[idx] = await mapper(items[idx], idx);
-        }
-    }
-
-    const workers = Array.from({ length: Math.min(limit, items.length) }, () => worker());
-    await Promise.all(workers);
-    return results;
-}
-
-async function deleteCmtAiCompat(localPrisma, { cfgId, docente, codigo_materia }) {
-    try {
-        await localPrisma.cmt_ai.deleteMany({
-            where: {
-                cfg_t_id: cfgId,
-                docente: String(docente),
-                codigo_materia: String(codigo_materia)
-            }
-        });
-    } catch (err) {
-        if (String(err?.message || '').includes('Unknown argument `docente`')) {
-            await localPrisma.cmt_ai.deleteMany({
-                where: { cfg_t_id: cfgId }
-            });
-            return;
-        }
-        throw err;
-    }
-}
-
-async function createCmtAiCompat(localPrisma, records) {
+async function saveCmtAiRecords(localPrisma, records) {
     if (!records.length) return;
-    try {
-        await localPrisma.cmt_ai.createMany({ data: records });
-    } catch (err) {
-        if (String(err?.message || '').includes('Unknown argument `docente`')) {
-            const sanitized = records.map((r) => ({
-                cfg_t_id: r.cfg_t_id,
-                aspecto_id: r.aspecto_id,
-                conclusion: r.conclusion,
-                conclusion_gen: r.conclusion_gen,
-                fortaleza: r.fortaleza,
-                debilidad: r.debilidad
-            }));
-            await localPrisma.cmt_ai.createMany({ data: sanitized });
-            return;
-        }
-        throw err;
-    }
+    await localPrisma.cmt_ai.createMany({ data: records });
 }
 
+/**
+ * Ejecuta análisis de comentarios docentes con filtros arbitrarios.
+ *
+ * Filtros aceptados en `query`:
+ *   cfg_t          (requerido) — id de la configuración de tipo
+ *   user_id        (requerido para usar key propia del usuario)
+ *   periodo        (opcional)
+ *   sede           (opcional)
+ *   programa       (opcional)
+ *   semestre       (opcional)
+ *   grupo          (opcional) — restringe a un único grupo
+ *   docente        (opcional) — restringe a un único docente
+ *   codigo_materia (opcional) — restringe a una única materia
+ *
+ * Jerarquía de agrupación:
+ *   periodo → sede → programa → semestre → docente → materia → grupo
+ *
+ * Cada combinación (sede, programa, semestre, docente, materia) se analiza
+ * de forma independiente. Si tiene más de un grupo se genera un consolidado.
+ */
 async function docenteCommentsAnalysis(query) {
-	const { localPrisma } = require('../../../../prisma/clients');
-	const cfgId = Number(query.cfg_t);
-	
-	// 1. Obtener todas las materias del docente para esta configuración
-	const evalRecords = await localPrisma.eval.findMany({
-		where: {
-			id_configuracion: cfgId,
-			docente: String(query.docente)
-		},
-		select: { codigo_materia: true },
-		distinct: ['codigo_materia']
-	});
-	
-	const materias = evalRecords
-		.map(r => r.codigo_materia)
-		.filter(Boolean);
-	
-	// Si se especifica una materia, analizar solo esa
-	const materiasAAnalizar = query.codigo_materia ? [String(query.codigo_materia)] : materias;
-	
-	if (!materiasAAnalizar.length) {
-		return {
-			success: false,
-			message: 'No hay evaluaciones para analizar'
-		};
-	}
-	
-    // 2. Analizar materias con concurrencia controlada
-    const resultadosRaw = await mapWithConcurrency(materiasAAnalizar, 2, async (codigo_materia) => {
-        const dataMateria = await repo.getDocenteCommentsWithMetrics({
-            ...query,
-            codigo_materia
+    const { localPrisma, userPrisma } = require('../../../../prisma/clients');
+    const cfgId  = Number(query.cfg_t);
+    const userId = query.user_id ? Number(query.user_id) : null;
+
+    if (!cfgId) throw Object.assign(new Error('cfg_t es requerido'), { status: 400 });
+
+    // 1. Resolver proveedor de IA del usuario (fallback: Ollama global)
+    const { provider, keyId } = await resolveProviderForUser(userId);
+
+    // 2. Construir filtro de consulta con todos los parámetros recibidos.
+    //    Si hay filtros de cascada académica se valida primero contra vista_academica_insitus
+    //    para obtener el conjunto válido de docentes dentro de ese scope.
+    const evalWhere = { id_configuracion: cfgId };
+    if (query.codigo_materia) evalWhere.codigo_materia = String(query.codigo_materia);
+
+    const hasCascadeFilters = Boolean(query.periodo || query.sede || query.facultad || query.programa || query.semestre || query.grupo);
+
+    if (hasCascadeFilters) {
+        const whereVista = {};
+        if (query.periodo)  whereVista.PERIODO      = String(query.periodo);
+        if (query.sede)     whereVista.NOMBRE_SEDE  = String(query.sede);
+        if (query.facultad) whereVista.NOM_FACULTAD = String(query.facultad);
+        if (query.programa) whereVista.NOM_PROGRAMA = String(query.programa);
+        if (query.semestre) whereVista.SEMESTRE      = String(query.semestre);
+        if (query.grupo)    whereVista.GRUPO         = String(query.grupo);
+        whereVista.NOT = { DOCENTE: 'DOCENTE SIN ASIGNAR' };
+
+        if (query.docente) whereVista.ID_DOCENTE = String(query.docente);
+
+        const vistaRows = await userPrisma.vista_academica_insitus.findMany({
+            where: whereVista,
+            select: { ID_DOCENTE: true },
+            distinct: ['ID_DOCENTE'],
         });
 
-        if (!dataMateria.total_respuestas) {
-            return {
-                codigo_materia,
-                estado: 'sin_respuestas'
-            };
+        const docentesEnScope = vistaRows.map(r => r.ID_DOCENTE).filter(Boolean);
+        if (!docentesEnScope.length) {
+            return { success: false, message: 'No hay docentes en el scope académico indicado' };
         }
 
-        const hasComments = hasTextComments(dataMateria);
+        evalWhere.docente = { in: docentesEnScope };
+    } else if (query.docente) {
+        evalWhere.docente = String(query.docente);
+    }
 
-        // 3. Limpiar registros previos para este docente, materia y cfg_t
-        await deleteCmtAiCompat(localPrisma, {
-            cfgId,
-            docente: query.docente,
-            codigo_materia
-        });
+    // 3. Cargar todos los evals que cumplen los filtros
+    const evals = await localPrisma.eval.findMany({
+        where:  evalWhere,
+        select: {
+            id: true,
+            periodo: true, sede: true, facultad: true, programa: true, semestre: true,
+            grupo: true, docente: true, codigo_materia: true, cmt_gen: true,
+        },
+    });
 
-        if (!hasComments) {
-            return {
-                codigo_materia,
-                estado: 'sin_comentarios'
-            };
+    if (!evals.length) {
+        return { success: false, message: 'No hay evaluaciones para los filtros dados' };
+    }
+
+    // 4. Cargar eval_det para todos los evals en una sola consulta
+    const evalIds = evals.map(e => e.id);
+    const detalles = await localPrisma.eval_det.findMany({
+        where:  { eval_id: { in: evalIds } },
+        select: { eval_id: true, cmt: true },
+    });
+
+    const cmtByEval = new Map();
+    for (const d of detalles) {
+        if ((d.cmt || '').trim()) {
+            if (!cmtByEval.has(d.eval_id)) cmtByEval.set(d.eval_id, []);
+            cmtByEval.get(d.eval_id).push(d.cmt.trim());
+        }
+    }
+
+    // 5. Agrupar por (periodo, sede, programa, semestre, docente, codigo_materia)
+    //    y dentro de cada grupo, recolectar comentarios por grupo académico
+    const materiaMap = new Map();
+    for (const ev of evals) {
+        const key = [
+            ev.periodo || '', ev.sede || '', ev.facultad || '', ev.programa || '',
+            ev.semestre || '', ev.docente || '', ev.codigo_materia || '',
+        ].join('|');
+
+        if (!materiaMap.has(key)) {
+            materiaMap.set(key, {
+                periodo:        ev.periodo,
+                sede:           ev.sede,
+                facultad:       ev.facultad,
+                programa:       ev.programa,
+                semestre:       ev.semestre,
+                docente:        ev.docente,
+                codigo_materia: ev.codigo_materia,
+                grupoMap:       new Map(),
+            });
         }
 
-        const analisisIA = await analyzeFromAggregated(dataMateria, query.docente);
+        const mat = materiaMap.get(key);
+        const g   = ev.grupo || 'SIN_GRUPO';
+        if (!mat.grupoMap.has(g)) mat.grupoMap.set(g, []);
+        if ((ev.cmt_gen || '').trim()) mat.grupoMap.get(g).push(ev.cmt_gen.trim());
+        for (const cmt of (cmtByEval.get(ev.id) || [])) mat.grupoMap.get(g).push(cmt);
+    }
 
-        if (analisisIA.analisis) {
-            const cmtAiRecords = [];
-            for (const aspecto of analisisIA.analisis.aspectos || []) {
-                cmtAiRecords.push({
-                    cfg_t_id: cfgId,
-                    docente: String(query.docente),
-                    codigo_materia: String(codigo_materia),
-                    aspecto_id: aspecto.aspecto_id,
-                    conclusion: aspecto.conclusion || null,
-                    conclusion_gen: analisisIA.analisis.conclusion_general || null,
-                    fortaleza: analisisIA.analisis.fortalezas || [],
-                    debilidad: analisisIA.analisis.debilidades || []
-                });
+    const materiasAAnalizar = Array.from(materiaMap.values());
+
+    // 6. Analizar cada combinación docente+materia con concurrencia controlada.
+    //    retries:0 porque el inner runQueue (analyzeFromAggregated) ya tiene sus propios reintentos.
+    //    timeoutMs generoso para que el inner queue pueda completar sus retries (3×120s por grupo).
+    let resultadosRaw;
+    try {
+    resultadosRaw = await runQueue(materiasAAnalizar, async (mat) => {
+        try {
+            const grupos = Array.from(mat.grupoMap.entries())
+                .map(([grupo, comentarios]) => ({ grupo, comentarios }));
+
+            const tieneContenido = grupos.some(g => g.comentarios.length > 0);
+
+            // Eliminar análisis previos para esta combinación exacta
+            await deleteCmtAiForDocente(localPrisma, {
+                cfgId,
+                docente:        mat.docente,
+                codigo_materia: mat.codigo_materia,
+                periodo:        mat.periodo,
+                sede:           mat.sede,
+                facultad:       mat.facultad,
+                programa:       mat.programa,
+                semestre:       mat.semestre,
+            });
+
+            if (!tieneContenido) {
+                return {
+                    docente: mat.docente, codigo_materia: mat.codigo_materia,
+                    periodo: mat.periodo, sede: mat.sede, facultad: mat.facultad,
+                    programa: mat.programa, semestre: mat.semestre,
+                    estado: 'sin_comentarios',
+                };
             }
 
-            await createCmtAiCompat(localPrisma, cmtAiRecords);
-        }
+            // Ejecutar análisis IA (con chunking automático si es necesario)
+            const analisisIA = await analyzeFromAggregated(
+                { docente: mat.docente, codigo_materia: mat.codigo_materia, grupos },
+                provider
+            );
 
+            // Persistir resultados
+            if (analisisIA.analisis) {
+                const { grupos: gruposAnalysis, conclusion_general, fortalezas, debilidades } = analisisIA.analisis;
+                const records = [];
+
+                // Un registro por grupo analizado
+                for (const g of gruposAnalysis) {
+                    records.push({
+                        cfg_t_id:       cfgId,
+                        docente:        mat.docente,
+                        codigo_materia: mat.codigo_materia,
+                        periodo:        mat.periodo,
+                        sede:           mat.sede,
+                        facultad:       mat.facultad,
+                        programa:       mat.programa,
+                        semestre:       mat.semestre,
+                        grupo:          g.grupo,
+                        user_ai_key_id: keyId,
+                        conclusion:     g.conclusion  || null,
+                        fortaleza:      g.fortalezas  || [],
+                        debilidad:      g.debilidades || [],
+                    });
+                }
+
+                // Registro consolidado (solo cuando hay más de un grupo)
+                if (gruposAnalysis.length > 1) {
+                    records.push({
+                        cfg_t_id:       cfgId,
+                        docente:        mat.docente,
+                        codigo_materia: mat.codigo_materia,
+                        periodo:        mat.periodo,
+                        sede:           mat.sede,
+                        facultad:       mat.facultad,
+                        programa:       mat.programa,
+                        semestre:       mat.semestre,
+                        grupo:          null,
+                        user_ai_key_id: keyId,
+                        conclusion:     conclusion_general || null,
+                        fortaleza:      fortalezas  || [],
+                        debilidad:      debilidades || [],
+                    });
+                }
+
+                await saveCmtAiRecords(localPrisma, records);
+            }
+
+            return {
+                docente:        mat.docente,
+                codigo_materia: mat.codigo_materia,
+                periodo:        mat.periodo,
+                sede:           mat.sede,
+                facultad:       mat.facultad,
+                programa:       mat.programa,
+                semestre:       mat.semestre,
+                estado:         'analizado',
+                analisis:       analisisIA.analisis ?? null,
+            };
+        } catch (err) {
+            return {
+                docente:        mat.docente,
+                codigo_materia: mat.codigo_materia,
+                periodo:        mat.periodo,
+                sede:           mat.sede,
+                facultad:       mat.facultad,
+                programa:       mat.programa,
+                semestre:       mat.semestre,
+                estado:         'error',
+                error:          err.message,
+            };
+        }
+    }, { concurrency: 2, retries: 0, timeoutMs: 540_000 });
+    } catch (err) {
         return {
-            codigo_materia,
-            estado: 'analizado',
-            analisis: analisisIA
+            success:             false,
+            message:             `Error durante el análisis: ${err.message}`,
+            proveedor:           provider.getName(),
+            materias_analizadas: materiasAAnalizar.length,
+            resultados:          [],
         };
-    });
+    }
 
     const resultados = resultadosRaw.filter(Boolean);
-	
-	// 4. Retornar el análisis generado
-	return {
-		success: true,
-		docente: query.docente,
-		materias_analizadas: materiasAAnalizar,
-		resultados
-	};
+    // Compatibilidad con el panel frontend: exponer el analisis del primer resultado exitoso
+    const primerAnalizado = resultados.find(r => r.estado === 'analizado' && r.analisis);
+
+    return {
+        success:            true,
+        proveedor:          provider.getName(),
+        materias_analizadas: materiasAAnalizar.length,
+        analisis:           primerAnalizado?.analisis ?? null,
+        resultados,
+    };
 }
 
 async function generateDocxReport({
     cfg_t,
     docente,
     codigo_materia,
-    ai_mode,
     sede,
     periodo,
     programa,
     semestre,
-    grupo
+    grupo,
 }) {
-    if (!cfg_t || !docente) throw new Error('cfg_t y docente son requeridos');
+    if (!cfg_t) throw new Error('cfg_t es requerido');
 
-    const { localPrisma } = require('../../../../prisma/clients');
+    const { localPrisma, userPrisma } = require('../../../../prisma/clients');
+    const { buildEvaluationReport } = require('./docx-report.builder');
+
     const cfgId = Number(cfg_t);
 
-    // ================================
-    // 1. Obtener datos para Word
-    // - docenteAspectMetrics: fuente oficial de métricas por aspecto (lo pintado en Word)
-    // - docenteComments: comentarios + conclusiones IA/cache
-    // ================================
-    const aspectData = await docenteAspectMetrics({
-        cfg_t,
-        docente,
-        codigo_materia,
-        sede,
-        periodo,
-        programa,
-        semestre,
-        grupo
+    // 1. Obtener lista de docentes a incluir en el reporte
+    const evalWhere = { id_configuracion: cfgId };
+    if (docente)        evalWhere.docente        = String(docente);
+    if (codigo_materia) evalWhere.codigo_materia = String(codigo_materia);
+    if (periodo)        evalWhere.periodo        = String(periodo);
+    if (sede)           evalWhere.sede           = String(sede);
+    if (programa)       evalWhere.programa       = String(programa);
+    if (semestre)       evalWhere.semestre       = String(semestre);
+    if (grupo)          evalWhere.grupo          = String(grupo);
+
+    const evalsDistinct = await localPrisma.eval.findMany({
+        where:  evalWhere,
+        select: { docente: true },
+        distinct: ['docente'],
     });
 
-    const metricsData = await docenteComments({
-        cfg_t,
-        docente,
-        codigo_materia,
-        sede,
-        periodo,
-        programa,
-        semestre,
-        grupo
-    });
+    if (!evalsDistinct.length) throw new Error('No hay evaluaciones para los filtros dados');
 
-    // Métricas por materia del docente
-    const materiasStats = await repo.getDocenteMateriaMetrics({ cfg_t, docente, sede, periodo, programa, semestre, grupo });
-    const materias = (materiasStats?.materias || []).map(m => {
-        const hasStudentResponses = Number(m.total_realizadas || 0) > 0;
-        const weightedOrStudentAvg = m.nota_final_ponderada ?? m.promedio_general;
-        const promedioMateria = hasStudentResponses && weightedOrStudentAvg != null
-            ? Number(Number(weightedOrStudentAvg).toFixed(2))
-            : 0.0;
+    const docenteIds = evalsDistinct.map(e => e.docente).filter(Boolean);
 
-        return {
-            codigo_materia: String(m.codigo_materia || ''),
-            nombre_materia: m.nombre_materia || String(m.codigo_materia || ''),
-            promedio_general: promedioMateria,
-            total_realizadas: Number(m.total_realizadas || 0)
-        };
-    });
-
-    const evaluacionEstudiantes = aspectData?.evaluacion_estudiantes || {};
-    const autoevaluacionDocente = aspectData?.autoevaluacion_docente || {};
-    const pesoEvaluacion = typeof evaluacionEstudiantes?.peso === 'number' ? evaluacionEstudiantes.peso : 0.8;
-    const pesoAutoevaluacion = typeof autoevaluacionDocente?.peso === 'number' ? autoevaluacionDocente.peso : 0.2;
-
-    const evalAspectos = Array.isArray(evaluacionEstudiantes?.aspectos)
-        ? evaluacionEstudiantes.aspectos
-        : [];
-    const autoAspectos = Array.isArray(autoevaluacionDocente?.aspectos)
-        ? autoevaluacionDocente.aspectos
-        : [];
-
-    const aspectSource = evalAspectos.length
-        ? evalAspectos
-        : (Array.isArray(metricsData?.aspectos) ? metricsData.aspectos : []);
-
-    if (!aspectSource.length) {
-        throw new Error('No hay evaluaciones para este docente/materia');
-    }
-    
-    // Usar el nombre del docente recuperado o el ID
-    const docenteNombre = metricsData.docente_nombre || docente;
-    const docenteDocumento = metricsData.docente_id || docente || '';
-    const materiaSeleccionada = codigo_materia
-        ? materias.find(m => m.codigo_materia === String(codigo_materia))
-        : materias[0];
-    const asignaturaNombre = materiaSeleccionada?.nombre_materia || (codigo_materia ? String(codigo_materia) : '');
-    const asignaturaCodigo = materiaSeleccionada?.codigo_materia || (codigo_materia ? String(codigo_materia) : '');
-
-    // ================================
-    // 2. Preparar aspectos con formato para el reporte
-    // ================================
-    const aiConclusionByAspectId = new Map(
-        (Array.isArray(metricsData?.aspectos) ? metricsData.aspectos : [])
-            .filter((asp) => asp?.aspecto_id != null)
-            .map((asp) => [asp.aspecto_id, asp.conclusion || ''])
-    );
-
-    const autoAspectById = new Map(
-        autoAspectos
-            .filter((asp) => asp?.aspecto_id != null)
-            .map((asp) => [asp.aspecto_id, asp])
-    );
-
-    const allAspectIds = Array.from(new Set([
-        ...aspectSource.map((asp) => asp?.aspecto_id).filter((id) => id != null),
-        ...autoAspectos.map((asp) => asp?.aspecto_id).filter((id) => id != null)
-    ]));
-
-    const aspectById = new Map(
-        aspectSource
-            .filter((asp) => asp?.aspecto_id != null)
-            .map((asp) => [asp.aspecto_id, asp])
-    );
-
-    const aspectos = allAspectIds.map((aspectoId) => {
-        const evalAsp = aspectById.get(aspectoId) || {};
-        const autoAsp = autoAspectById.get(aspectoId) || {};
-
-        const promedioEval = typeof evalAsp.promedio === 'number' ? evalAsp.promedio : null;
-        const promedioAuto = typeof autoAsp.promedio === 'number' ? autoAsp.promedio : null;
-        const promedioPonderado = ((promedioEval ?? 0) * pesoEvaluacion) + ((promedioAuto ?? 0) * pesoAutoevaluacion);
-        const promedioEvalNum = Number((promedioEval ?? 0).toFixed(2));
-        const promedioAutoNum = Number((promedioAuto ?? 0).toFixed(2));
-        const promedioFinalNum = Number(promedioPonderado.toFixed(2));
-
-        return {
-            aspecto_id: aspectoId,
-            aspecto_nombre: evalAsp.nombre || autoAsp.nombre || `Aspecto ${aspectoId}`,
-            suma: evalAsp.suma || 0,
-            promedio: promedioFinalNum,
-            desviacion: evalAsp.desviacion != null ? Number(evalAsp.desviacion.toFixed(2)) : 0,
-            total_respuestas: evalAsp.total_respuestas || 0,
-            promedio_estudiantes: promedioEvalNum,
-            promedio_autoevaluacion: promedioAutoNum,
-            peso_evaluacion: Number(pesoEvaluacion.toFixed(2)),
-            peso_autoevaluacion: Number(pesoAutoevaluacion.toFixed(2)),
-            formula_aspecto: `${promedioEvalNum.toFixed(2)} x ${Number(pesoEvaluacion.toFixed(2)).toFixed(2)} + ${promedioAutoNum.toFixed(2)} x ${Number(pesoAutoevaluacion.toFixed(2)).toFixed(2)} = ${promedioFinalNum.toFixed(2)}`,
-            conclusion: aiConclusionByAspectId.get(aspectoId) || ''
-        };
-    });
-
-    // ================================
-    // 3. Usar métricas calculadas del repository
-    // ================================
-    const promedioGeneralSrc = aspectData?.resultado_final?.nota_final_ponderada
-        ?? aspectData?.evaluacion_estudiantes?.promedio_general;
-    const desviacionGeneralSrc = aspectData?.evaluacion_estudiantes?.desviacion;
-
-    const promedioGeneral = promedioGeneralSrc != null 
-        ? Number(promedioGeneralSrc.toFixed(2)) 
-        : 0;
-    const desviacionGeneral = desviacionGeneralSrc != null 
-        ? Number(desviacionGeneralSrc.toFixed(2)) 
-        : 0;
-    const porcentajeCumplimiento = metricsData.porcentaje_cumplimiento || 0;
-
-    // ================================
-    // 4. Obtener conclusiones, fortalezas y debilidades
-    // ================================
-    const mode = String(ai_mode || 'cached').toLowerCase();
-    const useAiConclusions = mode !== 'none';
-    const conclusionGen = useAiConclusions ? (metricsData.conclusion_gen || '') : '';
-    const fortalezas = useAiConclusions && Array.isArray(metricsData.fortalezas) ? metricsData.fortalezas : [];
-    const debilidades = useAiConclusions && Array.isArray(metricsData.debilidades) ? metricsData.debilidades : [];
-
-    // ================================
-    // 5. Cargar la plantilla DOCX
-    // ================================
-    const templatePath = path.resolve(__dirname, '../../templates/Carta_UniPutumayo.docx');
-    const content = fs.readFileSync(templatePath, 'binary');
-    const zip = new PizZip(content);
-
-    // Preparar módulo de imágenes
-    let imageModule = null;
-    let imageModulePresent = false;
+    // 2. Resolver nombres de docentes desde userPrisma
+    let nombresMap = new Map();
     try {
-        let ImageModule;
-        try {
-            ImageModule = require('docxtemplater-image-module-free');
-        } catch (e1) {
-            try {
-                ImageModule = require('docxtemplater-image-module');
-            } catch (e2) {
-                console.warn('[docx-report] No image module found:', e1.message);
-                throw e2;
-            }
-        }
-        imageModule = new ImageModule({
-            getImage: function(tagValue) {
-                if (Buffer.isBuffer(tagValue)) return tagValue;
-                if (typeof tagValue === 'string' && tagValue.startsWith('data:image/')) {
-                    const base64 = tagValue.split(',')[1];
-                    return Buffer.from(base64, 'base64');
-                }
-                return tagValue;
+        const registros = await userPrisma.vista_academica_insitus.findMany({
+            where: {
+                ID_DOCENTE: { in: docenteIds },
+                NOT: { DOCENTE: 'DOCENTE SIN ASIGNAR' },
             },
-            getSize: function() { return [666, 450]; },
+            select: { ID_DOCENTE: true, DOCENTE: true },
+            distinct: ['ID_DOCENTE'],
         });
-        imageModulePresent = true;
-    } catch (e) {
-        console.warn('[docx-report] Failed to prepare image module:', e.message);
-    }
+        for (const r of registros) nombresMap.set(r.ID_DOCENTE, r.DOCENTE);
+    } catch { /* userPrisma puede no estar disponible en todos los entornos */ }
 
-    const doc = new Docxtemplater(zip, {
-        paragraphLoop: true,
-        linebreaks: true,
-        delimiters: { start: '[[', end: ']]' },
-        modules: imageModulePresent ? [imageModule] : [],
-    });
+    // 3. Para cada docente, recopilar: aspectos, materias, cmt_ai, chart
+    const filterBase = { cfg_t, codigo_materia, sede, periodo, programa, semestre, grupo };
 
-    // ================================
-    // 6. Generar gráfica de barras
-    // ================================
-    let chartBuffer = null;
-    const labels = aspectos.map(a => a.aspecto_nombre);
-    const values = aspectos.map(a => a.promedio);
-    const chartConfiguration = {
-        type: 'bar',
-        data: {
-            labels,
-            datasets: [
-                {
-                    label: 'Promedio por aspecto',
-                    data: values,
-                    backgroundColor: '#1976d2',
+    const docentesData = await Promise.all(docenteIds.map(async (doc_id) => {
+        const q = { ...filterBase, docente: doc_id };
+
+        const [aspectos, materiasRaw, cmtAiRecords] = await Promise.all([
+            docenteAspectMetrics(q),
+            docenteMateriaMetrics(q),
+            localPrisma.cmt_ai.findMany({
+                where: {
+                    cfg_t_id:       cfgId,
+                    docente:        String(doc_id),
+                    ...(codigo_materia && { codigo_materia: String(codigo_materia) }),
+                    ...(periodo  && { periodo:  String(periodo)  }),
+                    ...(sede     && { sede:     String(sede)     }),
+                    ...(programa && { programa: String(programa) }),
+                    ...(semestre && { semestre: String(semestre) }),
+                    ...(grupo    && { grupo:    String(grupo)    }),
                 },
-            ],
-        },
-        options: {
-            indexAxis: 'y',
-            responsive: false,
-            plugins: {
-                legend: { display: false },
-                title: { display: false },
-                tooltip: { enabled: true },
-            },
-            scales: {
-                x: { beginAtZero: true, suggestedMax: 2 },
-                y: { ticks: { maxRotation: 0, minRotation: 0 } },
-            },
-        },
-    };
-    
-    try {
-        const { ChartJSNodeCanvas } = require('chartjs-node-canvas');
-        const width = 666;
-        const height = 450;
-        const chartJSNodeCanvas = new ChartJSNodeCanvas({ width, height, backgroundColour: 'white' });
-        chartBuffer = await chartJSNodeCanvas.renderToBuffer(chartConfiguration);
-    } catch (err) {
-        chartBuffer = null;
-    }
+                select: {
+                    codigo_materia: true,
+                    grupo:          true,
+                    conclusion:     true,
+                    fortaleza:      true,
+                    debilidad:      true,
+                },
+            }),
+        ]);
 
-    if (chartBuffer) {
-        try {
-            const outDir = path.resolve(process.cwd(), 'tmp');
-            if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
-            const outPath = path.join(outDir, 'chart.png');
-            fs.writeFileSync(outPath, chartBuffer);
-        } catch (e) {
-            console.warn('[docx-report] Failed to write chart.png:', e.message);
+        // Indexar cmt_ai por "codigo_materia|grupo" para acceso O(1)
+        const cmtAiMap = new Map();
+        for (const r of cmtAiRecords) {
+            cmtAiMap.set(`${r.codigo_materia}|${r.grupo ?? 'null'}`, r);
         }
-    }
 
-    // ================================
-    // 7. Preparar datos para el DOCX
-    // ================================
-    
-    // Construir lista de contexto
-    const contexto_list = [];
-    if (sede) contexto_list.push({ label: 'Sede', value: sede });
-    if (periodo) contexto_list.push({ label: 'Período', value: periodo });
-    if (programa) contexto_list.push({ label: 'Programa', value: programa });
-    if (semestre) contexto_list.push({ label: 'Semestre', value: semestre });
-    if (grupo) contexto_list.push({ label: 'Grupo', value: grupo });
-    
-    const data = {
-        // Información básica
-        docente_nombre: docenteNombre,
-        docente_documento: docenteDocumento,
-        docente: docenteDocumento, // Para plantillas que usen [[docente]]
-        asignatura_nombre: asignaturaNombre,
-        asignatura_codigo: asignaturaCodigo,
-        materias,
+        const chartAspectos = Array.isArray(aspectos?.evaluacion_estudiantes?.aspectos)
+            ? aspectos.evaluacion_estudiantes.aspectos
+            : [];
+        const chartBars  = buildAspectChartBars(chartAspectos);
+        const chartImage = await buildAspectBarChartImage(chartAspectos);
 
-        // Fechas
-        informe_fecha: formatDate(Date.now()),
-        informe_fecha_hora: formatDateTimeBogota(Date.now()),
+        const materias = (materiasRaw?.materias ?? []).map((m) => ({
+            ...m,
+            promedio: resolvePromedioForDocx(m),
+            grupos: Array.isArray(m.grupos)
+                ? m.grupos.map(g => ({ ...g, promedio: resolvePromedioForDocx(g) }))
+                : m.grupos,
+        }));
 
-        // Contexto
-        contexto_list,
-
-        // Gráfica
-        has_chart: Boolean(chartBuffer && imageModulePresent),
-        chart_image: (chartBuffer && imageModulePresent)
-            ? `data:image/png;base64,${chartBuffer.toString('base64')}`
-            : undefined,
-
-        // Métricas
-        promedio_general: promedioGeneral,
-        desviacion_general: desviacionGeneral,
-        porcentaje_cumplimiento: Number(porcentajeCumplimiento.toFixed(2)),
-        promedio_estudiantes_general: evaluacionEstudiantes?.promedio_general ?? 0,
-        promedio_autoevaluacion_general: autoevaluacionDocente?.promedio_general ?? 0,
-        nota_final_ponderada: aspectData?.resultado_final?.nota_final_ponderada ?? promedioGeneral,
-        peso_evaluacion_estudiantes: pesoEvaluacion,
-        peso_autoevaluacion_docente: pesoAutoevaluacion,
-        formula_nota_final: `${Number(evaluacionEstudiantes?.promedio_general ?? 0).toFixed(2)} x ${Number(pesoEvaluacion).toFixed(2)} + ${Number(autoevaluacionDocente?.promedio_general ?? 0).toFixed(2)} x ${Number(pesoAutoevaluacion).toFixed(2)} = ${Number(aspectData?.resultado_final?.nota_final_ponderada ?? promedioGeneral).toFixed(2)}`,
-
-        total_evaluaciones: metricsData.total_evaluaciones || 0,
-        total_realizadas: metricsData.total_realizadas || 0,
-        total_pendientes: metricsData.total_pendientes || 0,
-
-        // Aspectos con conclusión corregida
-        aspectos: aspectos.map(asp => ({
-            ...asp,
-            ai_conclusion: useAiConclusions ? (asp.conclusion || '') : ''
-        })),
-
-        // Conclusiones (nombres ajustados a plantilla)
-        ai_conclusion_general: conclusionGen,
-        ai_fortalezas_generales: fortalezas,
-        ai_debilidades_generales: debilidades,
-    };
-
-    try {
-        doc.render(data);
-    } catch (e) {
-        const explanation = e.properties?.explanation || e.message;
-        throw new Error(`Error en plantilla DOCX: ${explanation}`);
-    }
-
-    return doc.getZip().generate({ type: 'nodebuffer' });
-}
-
-/**
- * Obtiene todos los docentes de un programa con sus métricas y análisis IA cacheado.
- * Retorna rankings de mejores y con más aspectos de mejora.
- */
-async function getReportePrograma(query) {
-    const { localPrisma } = require('../../../../prisma/clients');
-    const cfgId = Number(query.cfg_t);
-    if (!cfgId) throw new Error('cfg_t es requerido');
-
-    // Todos los docentes del programa (sin paginación límite alto)
-    const docentesResult = await repo.getAllDocentesStats(
-        { ...query, page: 1, limit: 200 },
-        {},
-        { sortBy: 'promedio_general', sortOrder: 'desc' }
-    );
-    const docentes = docentesResult.data || [];
-    const docenteIds = docentes.map(d => d.docente).filter(Boolean);
-
-    // Obtener análisis IA cacheado de cmt_ai para todos los docentes
-    let cmtAiAll = [];
-    if (docenteIds.length) {
-        try {
-            cmtAiAll = await localPrisma.cmt_ai.findMany({
-                where: { cfg_t_id: cfgId, docente: { in: docenteIds } },
-                select: { docente: true, conclusion_gen: true, fortaleza: true, debilidad: true }
-            });
-        } catch (err) {
-            if (String(err?.message || '').includes('Unknown argument `docente`')) {
-                cmtAiAll = await localPrisma.cmt_ai.findMany({
-                    where: { cfg_t_id: cfgId },
-                    select: { conclusion_gen: true, fortaleza: true, debilidad: true }
-                });
-            } else throw err;
-        }
-    }
-
-    // Agrupar AI por docente
-    const aiByDocente = new Map();
-    for (const rec of cmtAiAll) {
-        const docId = rec.docente;
-        if (!docId) continue;
-        const existing = aiByDocente.get(docId) || { fortalezas: new Set(), debilidades: new Set(), conclusion_gen: null };
-        if (rec.conclusion_gen && !existing.conclusion_gen) existing.conclusion_gen = rec.conclusion_gen;
-        const forts = parseJsonSafe(rec.fortaleza, []);
-        const debs = parseJsonSafe(rec.debilidad, []);
-        forts.forEach(f => { if (f) existing.fortalezas.add(f); });
-        debs.forEach(d => { if (d) existing.debilidades.add(d); });
-        aiByDocente.set(docId, existing);
-    }
-
-    // Combinar docentes con IA
-    const docentesConAI = docentes.map(d => {
-        const ai = aiByDocente.get(d.docente);
         return {
-            ...d,
-            ai_analisis: ai ? {
-                conclusion_gen: ai.conclusion_gen,
-                fortalezas: Array.from(ai.fortalezas),
-                debilidades: Array.from(ai.debilidades),
-                tiene_analisis: true
-            } : { fortalezas: [], debilidades: [], conclusion_gen: null, tiene_analisis: false }
+            docente:           doc_id,
+            nombre_docente:    nombresMap.get(doc_id) ?? null,
+            nota_final:        aspectos?.resultado_final?.nota_final_ponderada ?? null,
+            aspectos,
+            materias,
+            cmtAiMap,
+            chartImage,
+            chartBarCount:     chartBars.length,
         };
+    }));
+
+    // 4. Construir y devolver el buffer DOCX
+    return buildEvaluationReport({
+        docentes:  docentesData,
+        periodo:   periodo  ?? null,
+        sede:      sede     ?? null,
+        programa:  programa ?? null,
+        semestre:  semestre ?? null,
+        grupo:     grupo    ?? null,
+        fecha_hora: formatDateTimeBogota(Date.now()),
     });
-
-    // Aspectos agregados del programa
-    const aspectoData = await repo.getDocenteAspectMetrics(query);
-
-    // Rankings
-    const conPuntaje = docentesConAI.filter(d => d.promedio_general != null);
-    const mejoresDocentes = [...conPuntaje]
-        .sort((a, b) => (b.promedio_general || 0) - (a.promedio_general || 0))
-        .slice(0, 5);
-    const docentesConMejora = [...conPuntaje]
-        .sort((a, b) => (a.promedio_general || 0) - (b.promedio_general || 0))
-        .slice(0, 5);
-
-    return {
-        programa: query.programa || 'Todos los programas',
-        total_docentes: docentes.length,
-        docentes: docentesConAI,
-        aspectos: aspectoData,
-        rankings: {
-            mejores_docentes: mejoresDocentes,
-            docentes_con_mejora: docentesConMejora
-        }
-    };
-}
-
-/**
- * Reporte consolidado: agrupa programas por sede (o todos si no se filtra por sede).
- * Incluye top docentes y docentes con aspectos de mejora por programa.
- */
-async function getReporteConsolidado(query) {
-    const { localPrisma } = require('../../../../prisma/clients');
-    const cfgId = Number(query.cfg_t);
-    if (!cfgId) throw new Error('cfg_t es requerido');
-
-    // Obtener resumen por programas
-    const { programas } = await repo.getEvaluationSummaryByProgram(query);
-
-    // Para cada programa, obtener top docentes
-    const programasConDocentes = await Promise.all(
-        programas.map(async (prog) => {
-            try {
-                const docentesResult = await repo.getAllDocentesStats(
-                    { ...query, programa: prog.nombre, page: 1, limit: 100 },
-                    {},
-                    { sortBy: 'promedio_general', sortOrder: 'desc' }
-                );
-                const docentes = docentesResult.data || [];
-
-                // AI cacheada
-                const docenteIds = docentes.map(d => d.docente).filter(Boolean);
-                let cmtAiAll = [];
-                if (docenteIds.length) {
-                    try {
-                        cmtAiAll = await localPrisma.cmt_ai.findMany({
-                            where: { cfg_t_id: cfgId, docente: { in: docenteIds } },
-                            select: { docente: true, conclusion_gen: true, fortaleza: true, debilidad: true }
-                        });
-                    } catch (err) {
-                        if (!String(err?.message || '').includes('Unknown argument `docente`')) throw err;
-                    }
-                }
-
-                const aiByDocente = new Map();
-                for (const rec of cmtAiAll) {
-                    if (!rec.docente) continue;
-                    const ex = aiByDocente.get(rec.docente) || { fortalezas: new Set(), debilidades: new Set(), conclusion_gen: null };
-                    if (rec.conclusion_gen && !ex.conclusion_gen) ex.conclusion_gen = rec.conclusion_gen;
-                    parseJsonSafe(rec.fortaleza, []).forEach(f => { if (f) ex.fortalezas.add(f); });
-                    parseJsonSafe(rec.debilidad, []).forEach(d => { if (d) ex.debilidades.add(d); });
-                    aiByDocente.set(rec.docente, ex);
-                }
-
-                const docentesConAI = docentes.map(d => ({
-                    ...d,
-                    ai_analisis: (() => {
-                        const ai = aiByDocente.get(d.docente);
-                        return ai ? {
-                            conclusion_gen: ai.conclusion_gen,
-                            fortalezas: Array.from(ai.fortalezas),
-                            debilidades: Array.from(ai.debilidades),
-                            tiene_analisis: true
-                        } : { fortalezas: [], debilidades: [], conclusion_gen: null, tiene_analisis: false };
-                    })()
-                }));
-
-                const conPuntaje = docentesConAI.filter(d => d.promedio_general != null);
-                const promedio_programa = conPuntaje.length
-                    ? conPuntaje.reduce((s, d) => s + (d.promedio_general || 0), 0) / conPuntaje.length
-                    : null;
-
-                return {
-                    ...prog,
-                    promedio_programa: promedio_programa != null ? Number(promedio_programa.toFixed(2)) : null,
-                    total_docentes: docentes.length,
-                    docentes: docentesConAI,
-                    mejores_docentes: [...conPuntaje].sort((a, b) => (b.promedio_general || 0) - (a.promedio_general || 0)).slice(0, 3),
-                    docentes_con_mejora: [...conPuntaje].sort((a, b) => (a.promedio_general || 0) - (b.promedio_general || 0)).slice(0, 3)
-                };
-            } catch {
-                return { ...prog, promedio_programa: null, total_docentes: 0, docentes: [], mejores_docentes: [], docentes_con_mejora: [] };
-            }
-        })
-    );
-
-    return {
-        sede: query.sede || 'Todas las sedes',
-        programas: programasConDocentes
-    };
-}
-
-/**
- * Reporte institucional: agrega todas las sedes con sus programas y métricas globales.
- */
-async function getReporteInstitucional(query) {
-    const { userPrisma, localPrisma } = require('../../../../prisma/clients');
-    const cfgId = Number(query.cfg_t);
-    if (!cfgId) throw new Error('cfg_t es requerido');
-
-    // Obtener todas las sedes disponibles
-    const sedesRaw = await userPrisma.vista_academica_insitus.findMany({
-        where: query.periodo ? { PERIODO: query.periodo } : {},
-        select: { NOMBRE_SEDE: true },
-        distinct: ['NOMBRE_SEDE']
-    });
-    const sedes = sedesRaw.map(s => s.NOMBRE_SEDE).filter(Boolean);
-
-    // Resumen global sin filtro de sede
-    const globalSummary = await repo.getEvaluationSummaryByProgram({ ...query });
-
-    // Para cada sede, obtener sus programas y métricas
-    const sedesData = await Promise.all(
-        sedes.map(async (sede) => {
-            const { programas } = await repo.getEvaluationSummaryByProgram({ ...query, sede });
-            const docentesResult = await repo.getAllDocentesStats(
-                { ...query, sede, page: 1, limit: 200 },
-                {},
-                { sortBy: 'promedio_general', sortOrder: 'desc' }
-            );
-            const docentes = docentesResult.data || [];
-            const conPuntaje = docentes.filter(d => d.promedio_general != null);
-            const promedio_sede = conPuntaje.length
-                ? Number((conPuntaje.reduce((s, d) => s + (d.promedio_general || 0), 0) / conPuntaje.length).toFixed(2))
-                : null;
-
-            // AI para top/bottom
-            const docenteIds = conPuntaje.map(d => d.docente).filter(Boolean);
-            let cmtAiAll = [];
-            if (docenteIds.length) {
-                try {
-                    cmtAiAll = await localPrisma.cmt_ai.findMany({
-                        where: { cfg_t_id: cfgId, docente: { in: docenteIds } },
-                        select: { docente: true, conclusion_gen: true, fortaleza: true, debilidad: true }
-                    });
-                } catch (err) {
-                    if (!String(err?.message || '').includes('Unknown argument `docente`')) throw err;
-                }
-            }
-            const aiByDocente = new Map();
-            for (const rec of cmtAiAll) {
-                if (!rec.docente) continue;
-                const ex = aiByDocente.get(rec.docente) || { fortalezas: new Set(), debilidades: new Set(), conclusion_gen: null };
-                if (rec.conclusion_gen && !ex.conclusion_gen) ex.conclusion_gen = rec.conclusion_gen;
-                parseJsonSafe(rec.fortaleza, []).forEach(f => { if (f) ex.fortalezas.add(f); });
-                parseJsonSafe(rec.debilidad, []).forEach(d => { if (d) ex.debilidades.add(d); });
-                aiByDocente.set(rec.docente, ex);
-            }
-            const docentesConAI = conPuntaje.map(d => ({
-                ...d,
-                ai_analisis: (() => {
-                    const ai = aiByDocente.get(d.docente);
-                    return ai ? { conclusion_gen: ai.conclusion_gen, fortalezas: Array.from(ai.fortalezas), debilidades: Array.from(ai.debilidades), tiene_analisis: true }
-                        : { fortalezas: [], debilidades: [], conclusion_gen: null, tiene_analisis: false };
-                })()
-            }));
-
-            return {
-                sede,
-                promedio_sede,
-                total_docentes: docentes.length,
-                total_programas: programas.length,
-                programas,
-                mejores_docentes: [...docentesConAI].sort((a, b) => (b.promedio_general || 0) - (a.promedio_general || 0)).slice(0, 3),
-                docentes_con_mejora: [...docentesConAI].sort((a, b) => (a.promedio_general || 0) - (b.promedio_general || 0)).slice(0, 3)
-            };
-        })
-    );
-
-    // Aspectos globales
-    const aspectoData = await repo.getDocenteAspectMetrics(query);
-
-    // Top/bottom global
-    const allDocentesResult = await repo.getAllDocentesStats(
-        { ...query, page: 1, limit: 300 },
-        {},
-        { sortBy: 'promedio_general', sortOrder: 'desc' }
-    );
-    const allDocentes = (allDocentesResult.data || []).filter(d => d.promedio_general != null);
-
-    return {
-        sedes: sedesData,
-        total_programas: globalSummary.programas.length,
-        total_docentes: allDocentes.length,
-        aspectos: aspectoData,
-        mejores_docentes_institucional: allDocentes.slice(0, 5),
-        docentes_con_mejora_institucional: [...allDocentes].sort((a, b) => (a.promedio_general || 0) - (b.promedio_general || 0)).slice(0, 5)
-    };
 }
 
 module.exports = {
@@ -906,7 +892,4 @@ module.exports = {
     docenteComments,
     docenteCommentsAnalysis,
     generateDocxReport,
-    getReportePrograma,
-    getReporteConsolidado,
-    getReporteInstitucional,
 };

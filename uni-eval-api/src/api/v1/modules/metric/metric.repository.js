@@ -1,13 +1,14 @@
 const { localPrisma, userPrisma } = require('../../../../prisma/clients');
 
 // Build dynamic filters for the remote academic view
-function buildVistaWhere({ sede, periodo, programa, semestre, grupo }) {
+function buildVistaWhere({ sede, periodo, facultad, programa, semestre, grupo }) {
 	const where = {};
-	if (sede) where.NOMBRE_SEDE = sede;
-	if (periodo) where.PERIODO = periodo;
+	if (periodo)  where.PERIODO      = periodo;
+	if (sede)     where.NOMBRE_SEDE  = sede;
+	if (facultad) where.NOM_FACULTAD = facultad;
 	if (programa) where.NOM_PROGRAMA = programa;
-	if (semestre) where.SEMESTRE = semestre;
-	if (grupo) where.GRUPO = grupo;
+	if (semestre) where.SEMESTRE     = semestre;
+	if (grupo)    where.GRUPO        = grupo;
 	// Excluir docente sin asignar
 	where.NOT = { DOCENTE: 'DOCENTE SIN ASIGNAR' };
 	return where;
@@ -30,6 +31,25 @@ function getMostFrequent(values) {
 	}
 	
 	return mostFrequent;
+}
+
+async function mapWithConcurrency(items, mapper, concurrency = 8) {
+	if (!Array.isArray(items) || items.length === 0) return [];
+	const safeConcurrency = Math.max(1, Math.min(concurrency, items.length));
+	const results = new Array(items.length);
+	let nextIndex = 0;
+
+	async function worker() {
+		while (true) {
+			const current = nextIndex;
+			nextIndex += 1;
+			if (current >= items.length) return;
+			results[current] = await mapper(items[current], current);
+		}
+	}
+
+	await Promise.all(Array.from({ length: safeConcurrency }, () => worker()));
+	return results;
 }
 
 async function computeEvaluationMetricsFromVista(vista, cfgId) {
@@ -60,7 +80,7 @@ async function computeEvaluationMetricsFromVista(vista, cfgId) {
 	const evalDetAny = evalIds.length
 		? await localPrisma.eval_det.findMany({
 				where: { eval_id: { in: evalIds } },
-				select: { eval_id: true }
+				select: { eval_id: true, cmt: true }
 			})
 		: [];
 	const evalsWithResponses = new Set(evalDetAny.map(d => d.eval_id));
@@ -141,11 +161,11 @@ async function computeEvaluationMetricsFromVista(vista, cfgId) {
 	};
 }
 
-async function getEvaluationSummary({ cfg_t, sede, periodo, programa, semestre, grupo }) {
+async function getEvaluationSummary({ cfg_t, sede, periodo, facultad, programa, semestre, grupo }) {
 	const cfgId = Number(cfg_t);
 	if (!cfgId) throw new Error('cfg_t is required');
 
-	const whereVista = buildVistaWhere({ sede, periodo, programa, semestre, grupo });
+	const whereVista = buildVistaWhere({ sede, periodo, facultad, programa, semestre, grupo });
 
 	// Universe from remote view (each row is a course-registration to be evaluated)
 	const vista = await userPrisma.vista_academica_insitus.findMany({
@@ -178,7 +198,7 @@ async function getEvaluationSummary({ cfg_t, sede, periodo, programa, semestre, 
 	const evalDetAny = evalIds.length
 		? await localPrisma.eval_det.findMany({
 				where: { eval_id: { in: evalIds } },
-				select: { eval_id: true }
+				select: { eval_id: true, cmt: true }
 			})
 		: [];
 	const evalsWithResponses = new Set(evalDetAny.map(d => d.eval_id));
@@ -282,11 +302,11 @@ async function getEvaluationSummary({ cfg_t, sede, periodo, programa, semestre, 
 	};
 }
 
-async function getEvaluationSummaryByProgram({ cfg_t, sede, periodo, programa, semestre, grupo }) {
+async function getEvaluationSummaryByProgram({ cfg_t, sede, periodo, facultad, programa, semestre, grupo }) {
 	const cfgId = Number(cfg_t);
 	if (!cfgId) throw new Error('cfg_t is required');
 
-	const whereVista = buildVistaWhere({ sede, periodo, semestre, grupo });
+	const whereVista = buildVistaWhere({ sede, periodo, facultad, semestre, grupo });
 
 	const vista = await userPrisma.vista_academica_insitus.findMany({
 		where: whereVista,
@@ -347,11 +367,11 @@ async function getEvaluationSummaryByProgram({ cfg_t, sede, periodo, programa, s
 	return { programas };
 }
 
-async function getAllDocentesStats({ cfg_t, sede, periodo, programa, semestre, grupo, page = 1, limit = 10 }, search = {}, sort = {}) {
+async function getAllDocentesStats({ cfg_t, sede, periodo, facultad, programa, semestre, grupo, page = 1, limit = 10 }, search = {}, sort = {}) {
 	const cfgId = Number(cfg_t);
 	if (!cfgId) throw new Error('cfg_t is required');
 
-	const whereVista = buildVistaWhere({ sede, periodo, programa, semestre, grupo });
+	const whereVista = buildVistaWhere({ sede, periodo, facultad, programa, semestre, grupo });
 
 	// ============================================================
 	// STEP 1: Get UNIQUE docentes from vista with DISTINCT
@@ -391,53 +411,56 @@ async function getAllDocentesStats({ cfg_t, sede, periodo, programa, semestre, g
 		});
 	}
 
-	// ============================================================
-	// STEP 4: Apply pagination on docente list (DB efficient)
-	// ============================================================
 	const total = filteredDocentes.length;
 	const skip = (page - 1) * limit;
-	const paginatedDocentes = filteredDocentes.slice(skip, skip + limit);
+	const metricSortActive = Boolean(sort?.sortBy && sort?.sortBy !== 'nombre_docente' && sort?.sortOrder);
 
-	// ============================================================
-	// STEP 5: Calculate stats ONLY for docentes in current page
-	// This avoids N+1 for all docentes, only for this page
-	// ============================================================
-	const pageResults = [];
-	for (const docente of paginatedDocentes) {
-		const stats = await getDocenteStats({
+	let data = [];
+
+	if (metricSortActive) {
+		// For metric-based sorting, compute all matching docentes first,
+		// then sort globally and paginate to keep pages stable.
+		const allResults = await mapWithConcurrency(filteredDocentes, (docente) => getDocenteStats({
 			cfg_t,
 			docente: docente.ID_DOCENTE,
 			sede,
 			periodo,
+			facultad,
 			programa,
 			semestre,
 			grupo
-		});
-		pageResults.push(stats);
-	}
+		}), 8);
 
-	// ============================================================
-	// STEP 6: Apply metric-based sorting (promedio_general, etc)
-	// Only applied to current page data (small dataset)
-	// ============================================================
-	if (sort?.sortBy && sort?.sortBy !== 'nombre_docente' && sort?.sortOrder) {
 		const { sortBy, sortOrder } = sort;
 		const order = sortOrder === 'desc' ? -1 : 1;
-		
-		pageResults.sort((a, b) => {
-			let aVal = a[sortBy];
-			let bVal = b[sortBy];
-			
-			// Handle null values
+		allResults.sort((a, b) => {
+			let aVal = a?.[sortBy];
+			let bVal = b?.[sortBy];
+
 			if (aVal == null) aVal = sortOrder === 'desc' ? -Infinity : Infinity;
 			if (bVal == null) bVal = sortOrder === 'desc' ? -Infinity : Infinity;
-			
+
 			return order * (Number(aVal) - Number(bVal));
 		});
+
+		data = allResults.slice(skip, skip + limit);
+	} else {
+		// For name sorting (already applied), paginate first then compute page stats.
+		const paginatedDocentes = filteredDocentes.slice(skip, skip + limit);
+		data = await mapWithConcurrency(paginatedDocentes, (docente) => getDocenteStats({
+			cfg_t,
+			docente: docente.ID_DOCENTE,
+			sede,
+			periodo,
+			facultad,
+			programa,
+			semestre,
+			grupo
+		}), 8);
 	}
 
 	return {
-		data: pageResults,
+		data,
 		pagination: {
 			page,
 			limit,
@@ -447,14 +470,14 @@ async function getAllDocentesStats({ cfg_t, sede, periodo, programa, semestre, g
 	};
 }
 
-async function getDocenteStats({ cfg_t, docente, sede, periodo, programa, semestre, grupo, page = 1, limit = 10 }) {
+async function getDocenteStats({ cfg_t, docente, sede, periodo, facultad, programa, semestre, grupo, page = 1, limit = 10 }) {
 	const cfgId = Number(cfg_t);
 	if (!cfgId) throw new Error('cfg_t is required');
 	if (!docente) {
 		return getAllDocentesStats({ cfg_t, sede, periodo, programa, semestre, grupo, page, limit });
 	}
 
-	const whereVista = buildVistaWhere({ sede, periodo, programa, semestre, grupo });
+	const whereVista = buildVistaWhere({ sede, periodo, facultad, programa, semestre, grupo });
 	whereVista.ID_DOCENTE = docente;
 
 	const vista = await userPrisma.vista_academica_insitus.findMany({
@@ -603,10 +626,10 @@ async function getDocenteStats({ cfg_t, docente, sede, periodo, programa, semest
 	};
 }
 
-async function getRanking({ cfg_t, sede, periodo, programa, semestre, grupo }) {
+async function getRanking({ cfg_t, sede, periodo, facultad, programa, semestre, grupo }) {
 	const cfgId = Number(cfg_t);
 	if (!cfgId) throw new Error('cfg_t is required');
-	const whereVista = buildVistaWhere({ sede, periodo, programa, semestre, grupo });
+	const whereVista = buildVistaWhere({ sede, periodo, facultad, programa, semestre, grupo });
 
 	const vista = await userPrisma.vista_academica_insitus.findMany({
 		where: whereVista,
@@ -620,105 +643,284 @@ async function getRanking({ cfg_t, sede, periodo, programa, semestre, grupo }) {
 		byDocente.set(v.ID_DOCENTE, entry);
 	}
 
-	// Global average for Bayesian adjustment
-	const globalScores = await localPrisma.eval_det.findMany({ select: { a_e_id: true } });
-	let globalAvg = 0;
-	if (globalScores.length) {
-		const aeIds = Array.from(new Set(globalScores.map(d => d.a_e_id)));
-		const aeRecords = await localPrisma.a_e.findMany({ where: { id: { in: aeIds } }, select: { escala_id: true } });
-		const escalaIds = aeRecords.map(r => r.escala_id).filter(Boolean);
-		const cfgE = await localPrisma.cfg_e.findMany({ where: { escala_id: { in: escalaIds } }, select: { puntaje: true } });
-		const scores = cfgE.map(c => Number(c.puntaje));
-		if (scores.length) globalAvg = scores.reduce((a, b) => a + b, 0) / scores.length;
+	const docenteIds = Array.from(byDocente.keys());
+	const estudianteIds = Array.from(new Set(vista.map(v => v.ID_ESTUDIANTE).filter(Boolean)));
+	if (!docenteIds.length || !estudianteIds.length) {
+		return {
+			ranking: [],
+			meta: {
+				m: 20,
+				global_avg: 0,
+				participacion_promedio: 0,
+				total_docentes: 0,
+				docentes_con_respuestas: 0,
+				docentes_sin_respuestas: 0
+			}
+		};
 	}
 
-	const m = 20; // smoothing constant
-	const PESO_ESTUDIANTES = 0.8;
-	const PESO_AUTOEVALUACION = 0.2;
-	const results = [];
+	const evals = await localPrisma.eval.findMany({
+		where: {
+			id_configuracion: cfgId,
+			docente: { in: docenteIds },
+			estudiante: { in: estudianteIds }
+		},
+		select: {
+			id: true,
+			docente: true,
+			estudiante: true,
+			cmt_gen: true
+		}
+	});
 
+	const evalById = new Map(evals.map(e => [e.id, e]));
+	const evalIds = evals.map(e => e.id);
+	const detalles = evalIds.length
+		? await localPrisma.eval_det.findMany({
+				where: { eval_id: { in: evalIds } },
+				select: { eval_id: true, a_e_id: true, cmt: true }
+			})
+		: [];
+
+	const aeIds = Array.from(new Set(detalles.map(d => d.a_e_id)));
+	const aeRecords = aeIds.length
+		? await localPrisma.a_e.findMany({ where: { id: { in: aeIds } }, select: { id: true, escala_id: true } })
+		: [];
+	const escalaByAe = new Map(aeRecords.map(r => [r.id, r.escala_id]));
+	const cfgEIds = Array.from(new Set(aeRecords.map(r => r.escala_id).filter(Boolean)));
+	const cfgE = cfgEIds.length
+		? await localPrisma.cfg_e.findMany({ where: { id: { in: cfgEIds } }, select: { id: true, puntaje: true } })
+		: [];
+	const puntajeByCfgEId = new Map(cfgE.map(c => [c.id, Number(c.puntaje)]));
+
+	const statsByDocente = new Map();
 	for (const [docente, info] of byDocente.entries()) {
-		const evals = await localPrisma.eval.findMany({ where: { id_configuracion: cfgId, docente }, select: { id: true } });
-		const evalIds = evals.map(e => e.id);
-		const detalles = evalIds.length ? await localPrisma.eval_det.findMany({ where: { eval_id: { in: evalIds } }, select: { a_e_id: true, eval_id: true } }) : [];
-		const aeIds = Array.from(new Set(detalles.map(d => d.a_e_id)));
-		let avg = null;
-		let suma = 0;
-		const totalRespuestas = detalles.length;
-		
-		if (aeIds.length && totalRespuestas > 0) {
-			const aeRecords = await localPrisma.a_e.findMany({ where: { id: { in: aeIds } }, select: { id: true, escala_id: true } });
-			const escalaByAe = new Map(aeRecords.map(r => [r.id, r.escala_id]));
-			const escalaIds = Array.from(new Set(aeRecords.map(r => r.escala_id).filter(Boolean)));
-			const cfgE = await localPrisma.cfg_e.findMany({ where: { escala_id: { in: escalaIds } }, select: { escala_id: true, puntaje: true } });
-			const puntajeByEscala = new Map(cfgE.map(c => [c.escala_id, Number(c.puntaje)]));
-			
-			// Sum all puntajes for all responses
-			for (const d of detalles) {
-				const escala = escalaByAe.get(d.a_e_id);
-				const puntaje = escala ? puntajeByEscala.get(escala) : undefined;
-				if (typeof puntaje === 'number') {
-					suma += puntaje;
-				}
-			}
-			
-			// Calculate average: suma total / total respuestas
-			if (suma > 0) {
-				avg = suma / totalRespuestas;
-			}
-		}
-		
-		// Get autoevaluacion metrics for this docente
-		const autoevaluacion = await getAutoevaluacionMetrics(docente);
-		let notaFinalPonderada = null;
-		let ponderadoEstudiantes = null;
-		let ponderadoAutoevaluacion = null;
-
-		// Calculate ponderado for evaluacion (80%)
-		if (avg != null) {
-			ponderadoEstudiantes = avg * PESO_ESTUDIANTES;
-		}
-
-		// Calculate ponderado for autoevaluacion (20%) if available
-		if (autoevaluacion && autoevaluacion.promedio_general != null) {
-			ponderadoAutoevaluacion = autoevaluacion.promedio_general * PESO_AUTOEVALUACION;
-		}
-
-		// Calculate final weighted score if both are available
-		if (ponderadoEstudiantes != null && ponderadoAutoevaluacion != null) {
-			notaFinalPonderada = ponderadoEstudiantes + ponderadoAutoevaluacion;
-		}
-
-		// Only count evaluations that have at least one response
-		const uniqueEvalIds = new Set(detalles.map(d => d.eval_id));
-		const v = uniqueEvalIds.size; // number of evaluations with responses
-		// Use nota_final_ponderada if available, otherwise use avg for Bayesian adjustment
-		const scoreForBayesian = notaFinalPonderada != null ? notaFinalPonderada : (avg ?? 0);
-		const bayesian = avg == null && !autoevaluacion ? 0 : (v / (v + m)) * scoreForBayesian + (m / (v + m)) * globalAvg;
-		
-		results.push({ 
-			docente, 
-			nombre_docente: info.nombre || null, 
-			promedio_evaluacion: avg ?? 0, 
-			nota_final_ponderada: notaFinalPonderada,
-			adjusted: bayesian, 
-			realizados: v, 
-			universo: info.students.size 
+		statsByDocente.set(docente, {
+			docente,
+			nombre_docente: info.nombre || null,
+			universo: info.students.size,
+			suma_puntajes: 0,
+			total_respuestas: 0,
+			puntajes: [],
+			comentarios_cmt: 0,
+			comentarios_cmt_gen: 0,
+			respuestas_estudiantes_set: new Set()
 		});
 	}
 
-	results.sort((a, b) => {
-		// Sort by nota_final_ponderada if available, otherwise by adjusted score
-		const hasNotatFinalPonderada = results.some(r => r.nota_final_ponderada != null);
-		if (hasNotatFinalPonderada) {
-			const scoreA = a.nota_final_ponderada != null ? a.nota_final_ponderada : 0;
-			const scoreB = b.nota_final_ponderada != null ? b.nota_final_ponderada : 0;
-			return scoreB - scoreA;
+	for (const e of evals) {
+		const st = statsByDocente.get(e.docente);
+		if (!st) continue;
+		if (String(e.cmt_gen || '').trim().length > 0) st.comentarios_cmt_gen += 1;
+	}
+
+	for (const d of detalles) {
+		const e = evalById.get(d.eval_id);
+		if (!e) continue;
+		const st = statsByDocente.get(e.docente);
+		if (!st) continue;
+
+		const escalaId = escalaByAe.get(d.a_e_id);
+		const puntaje = escalaId ? puntajeByCfgEId.get(escalaId) : undefined;
+		if (typeof puntaje === 'number') {
+			st.suma_puntajes += puntaje;
+			st.total_respuestas += 1;
+			st.puntajes.push(puntaje);
+			if (e.estudiante) st.respuestas_estudiantes_set.add(e.estudiante);
 		}
-		return b.adjusted - a.adjusted;
+
+		if (String(d.cmt || '').trim().length > 0) {
+			st.comentarios_cmt += 1;
+		}
+	}
+
+	const docentesConRespuestas = Array.from(statsByDocente.values()).filter(d => d.total_respuestas > 0);
+	const docentesSinRespuestas = Array.from(statsByDocente.values()).filter(d => d.total_respuestas === 0);
+
+	function median(values) {
+		if (!values.length) return 0;
+		const sorted = [...values].sort((a, b) => a - b);
+		const mid = Math.floor(sorted.length / 2);
+		return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
+	}
+
+	function clamp(value, min, max) {
+		return Math.max(min, Math.min(max, value));
+	}
+
+	function roundToTwo(value) {
+		if (typeof value !== 'number' || Number.isNaN(value)) return value;
+		return Number(value.toFixed(2));
+	}
+
+	const totalRespuestasPorDocente = docentesConRespuestas.map(d => d.total_respuestas);
+	const medianRaw = median(totalRespuestasPorDocente);
+	const m = clamp(medianRaw || 20, 10, 50);
+
+	let globalSum = 0;
+	let globalCount = 0;
+	for (const d of docentesConRespuestas) {
+		globalSum += d.suma_puntajes;
+		globalCount += d.total_respuestas;
+	}
+	const globalAvg = globalCount > 0 ? globalSum / globalCount : 0;
+
+	const participaciones = docentesConRespuestas
+		.filter(d => d.universo > 0)
+		.map(d => d.respuestas_estudiantes_set.size / d.universo);
+	const participacionPromedio = participaciones.length
+		? participaciones.reduce((acc, p) => acc + p, 0) / participaciones.length
+		: 0;
+
+	const results = await Promise.all(docentesConRespuestas.map(async (d) => {
+		const promedioDocente = d.total_respuestas > 0 ? d.suma_puntajes / d.total_respuestas : 0;
+		const desviacion = d.total_respuestas > 0
+			? Math.sqrt(d.puntajes.reduce((acc, x) => acc + Math.pow(x - promedioDocente, 2), 0) / d.total_respuestas)
+			: null;
+
+		const v = d.total_respuestas;
+		const adjusted = (v / (v + m)) * promedioDocente + (m / (v + m)) * globalAvg;
+
+		const respuestasUnicas = d.respuestas_estudiantes_set.size;
+		const participacion = d.universo > 0 ? (respuestasUnicas / d.universo) : 0;
+		const factorParticipacion = participacionPromedio > 0
+			? Math.sqrt((participacion + participacionPromedio) / (2 * participacionPromedio))
+			: 1;
+		const factorConfianza = Math.min(1, v / m);
+		const scoreRank = adjusted * factorParticipacion * factorConfianza;
+
+		// Get all stats from getDocenteStats
+		const docenteStats = await getDocenteStats({ cfg_t, docente: d.docente, sede, periodo, facultad, programa, semestre, grupo });
+		
+		// Get eval metrics from getDocenteAspectMetrics for this docente
+		const aspectMetrics = await getDocenteAspectMetrics({ cfg_t, docente: d.docente });
+		const evalData = {
+			total_respuestas: aspectMetrics?.evaluacion_estudiantes?.total_respuestas ?? v,
+			total_cmt: aspectMetrics?.evaluacion_estudiantes?.total_cmt ?? 0,
+			total_cmt_gen: aspectMetrics?.evaluacion_estudiantes?.total_cmt_gen ?? 0,
+			suma_cmt: aspectMetrics?.evaluacion_estudiantes?.suma_cmt ?? 0,
+			nota_final_ponderada: aspectMetrics?.resultado_final?.nota_final_ponderada ?? aspectMetrics?.evaluacion_estudiantes?.promedio_general ?? roundToTwo(promedioDocente)
+		};
+
+		return {
+			docente: d.docente,
+			nombre_docente: d.nombre_docente,
+			total_evaluaciones: docenteStats?.total_evaluaciones ?? 0,
+			total_realizadas: docenteStats?.total_realizadas ?? 0,
+			total_pendientes: docenteStats?.total_pendientes ?? 0,
+			total_evaluaciones_registradas: docenteStats?.total_evaluaciones_registradas ?? 0,
+			total_estudiantes_registrados: docenteStats?.total_estudiantes_registrados ?? 0,
+			porcentaje_cumplimiento: docenteStats?.porcentaje_cumplimiento != null ? roundToTwo(docenteStats.porcentaje_cumplimiento) : 0,
+			score_rank: roundToTwo(scoreRank),
+			promedio_docente: roundToTwo(promedioDocente),
+			promedio_evaluacion: roundToTwo(promedioDocente),
+			adjusted: roundToTwo(adjusted),
+			universo: d.universo,
+			desviacion_estandar: desviacion == null ? null : roundToTwo(desviacion),
+			eval: evalData,
+			factores: {
+				v,
+				m,
+				global_avg: roundToTwo(globalAvg),
+				participacion_promedio: roundToTwo(participacionPromedio),
+				factor_participacion: roundToTwo(factorParticipacion),
+				factor_confianza: roundToTwo(factorConfianza)
+			},
+			calculo: {
+				promedio_docente: {
+					suma_puntajes: d.suma_puntajes,
+					total_respuestas: v,
+					formula: 'SUM(puntajes) / total_respuestas'
+				},
+				adjusted: {
+					formula: '(v/(v+m))*promedio_docente + (m/(v+m))*global_avg'
+				},
+				score_rank: {
+					formula: 'adjusted * factor_participacion * factor_confianza'
+				}
+			}
+		};
+	}));
+
+	results.sort((a, b) => {
+		if (b.score_rank !== a.score_rank) return b.score_rank - a.score_rank;
+		const cmtA = a.eval?.suma_cmt ?? 0;
+		const cmtB = b.eval?.suma_cmt ?? 0;
+		if (cmtB !== cmtA) return cmtB - cmtA;
+		const respA = a.eval?.total_respuestas ?? 0;
+		const respB = b.eval?.total_respuestas ?? 0;
+		if (respB !== respA) return respB - respA;
+		const desvA = a.desviacion_estandar == null ? Number.POSITIVE_INFINITY : a.desviacion_estandar;
+		const desvB = b.desviacion_estandar == null ? Number.POSITIVE_INFINITY : b.desviacion_estandar;
+		return desvA - desvB;
 	});
-	
-	return { ranking: results };
+
+	const zeroResults = await Promise.all(docentesSinRespuestas.map(async (d) => {
+		// Get all stats from getDocenteStats
+		const docenteStats = await getDocenteStats({ cfg_t, docente: d.docente, sede, periodo, facultad, programa, semestre, grupo });
+		
+		// Get eval metrics from getDocenteAspectMetrics for docentes sin respuestas
+		const aspectMetrics = await getDocenteAspectMetrics({ cfg_t, docente: d.docente });
+		const evalData = {
+			total_respuestas: aspectMetrics?.evaluacion_estudiantes?.total_respuestas ?? 0,
+			total_cmt: aspectMetrics?.evaluacion_estudiantes?.total_cmt ?? 0,
+			total_cmt_gen: aspectMetrics?.evaluacion_estudiantes?.total_cmt_gen ?? 0,
+			suma_cmt: aspectMetrics?.evaluacion_estudiantes?.suma_cmt ?? 0,
+			nota_final_ponderada: aspectMetrics?.resultado_final?.nota_final_ponderada ?? aspectMetrics?.evaluacion_estudiantes?.promedio_general ?? 0.00
+		};
+
+		return {
+			docente: d.docente,
+			nombre_docente: d.nombre_docente,
+			total_evaluaciones: docenteStats?.total_evaluaciones ?? 0,
+			total_realizadas: docenteStats?.total_realizadas ?? 0,
+			total_pendientes: docenteStats?.total_pendientes ?? 0,
+			total_evaluaciones_registradas: docenteStats?.total_evaluaciones_registradas ?? 0,
+			total_estudiantes_registrados: docenteStats?.total_estudiantes_registrados ?? 0,
+			porcentaje_cumplimiento: docenteStats?.porcentaje_cumplimiento != null ? roundToTwo(docenteStats.porcentaje_cumplimiento) : 0,
+			score_rank: 0.00,
+			promedio_docente: 0.00,
+			promedio_evaluacion: 0.00,
+			adjusted: 0.00,
+			universo: d.universo,
+			desviacion_estandar: null,
+			eval: evalData,
+			factores: {
+				v: 0,
+				m,
+				global_avg: roundToTwo(globalAvg),
+				participacion_promedio: roundToTwo(participacionPromedio),
+				factor_participacion: 0.00,
+				factor_confianza: 0.00
+			},
+			calculo: {
+				promedio_docente: {
+					suma_puntajes: 0,
+					total_respuestas: 0,
+					formula: 'SUM(puntajes) / total_respuestas'
+				},
+				adjusted: {
+					formula: '(v/(v+m))*promedio_docente + (m/(v+m))*global_avg'
+				},
+				score_rank: {
+					formula: 'adjusted * factor_participacion * factor_confianza'
+				}
+			},
+			sin_respuestas: true
+		};
+	}));
+
+	return {
+		ranking: [...results, ...zeroResults],
+		meta: {
+			m,
+			global_avg: roundToTwo(globalAvg),
+			participacion_promedio: roundToTwo(participacionPromedio),
+			total_docentes: statsByDocente.size,
+			docentes_con_respuestas: docentesConRespuestas.length,
+			docentes_sin_respuestas: docentesSinRespuestas.length
+		}
+	};
 }
 
 // Helper function to get autoevaluacion metrics for a docente
@@ -747,10 +949,10 @@ async function getAutoevaluacionMetrics(docenteId) {
 	if (!evalIds.length) return null;
 
 	// Get all responses with aspect IDs
-	const detalles = await localPrisma.eval_det.findMany({
-		where: { eval_id: { in: evalIds } },
-		select: { a_e_id: true }
-	});
+		const detalles = await localPrisma.eval_det.findMany({
+			where: { eval_id: { in: evalIds } },
+			select: { a_e_id: true, cmt: true }
+		});
 	const aeIds = Array.from(new Set(detalles.map(d => d.a_e_id)));
 
 	if (!aeIds.length) return null;
@@ -875,7 +1077,7 @@ async function getAutoevaluacionMetricsForDocentes(docentesList) {
 
 	const detalles = await localPrisma.eval_det.findMany({
 		where: { eval_id: { in: evalIds } },
-		select: { a_e_id: true, eval_id: true }
+		select: { a_e_id: true, eval_id: true, cmt: true }
 	});
 	const aeIds = Array.from(new Set(detalles.map(d => d.a_e_id)));
 
@@ -984,16 +1186,102 @@ function buildZeroAutoevaluacionFromAspectos(aspectos = []) {
 	};
 }
 
-async function getDocenteAspectMetrics({ cfg_t, docente, codigo_materia, sede, periodo, programa, semestre, grupo }) {
+function roundDecimals(obj) {
+	if (Array.isArray(obj)) {
+		return obj.map(roundDecimals);
+	} else if (obj && typeof obj === 'object') {
+		const rounded = {};
+		for (const [key, value] of Object.entries(obj)) {
+			if (typeof value === 'number' && !Number.isInteger(value)) {
+				rounded[key] = Number(value.toFixed(2));
+			} else if (Array.isArray(value) || (value && typeof value === 'object')) {
+				rounded[key] = roundDecimals(value);
+			} else {
+				rounded[key] = value;
+			}
+		}
+		return rounded;
+	}
+	return obj;
+}
+
+async function getDocenteAspectMetrics({ cfg_t, docente, codigo_materia, sede, periodo, facultad, programa, semestre, grupo }) {
+		// ...existing code...
 	const cfgId = Number(cfg_t);
 	if (!cfgId) throw new Error('cfg_t is required');
 
+	const cfgRelation = await localPrisma.cfg_t_rel.findFirst({
+		where: {
+			OR: [
+				{ cfg_eval_id: cfgId },
+				{ cfg_autoeval_id: cfgId }
+			]
+		},
+		select: { id: true }
+	});
+	const hasCfgPair = Boolean(cfgRelation);
+	const hasVistaFilters = Boolean(sede || periodo || programa || semestre || grupo);
+
+	let scopeByDocente = new Map();
+	if (hasVistaFilters) {
+		const whereVista = buildVistaWhere({ sede, periodo, facultad, programa, semestre, grupo });
+		if (docente) {
+			whereVista.ID_DOCENTE = String(docente);
+		}
+		if (codigo_materia) {
+			const codigoMatNum = Number(codigo_materia);
+			if (!isNaN(codigoMatNum)) {
+				whereVista.COD_ASIGNATURA = codigoMatNum;
+			}
+		}
+
+		const vista = await userPrisma.vista_academica_insitus.findMany({
+			where: whereVista,
+			select: {
+				ID_DOCENTE: true,
+				ID_ESTUDIANTE: true,
+				COD_ASIGNATURA: true
+			}
+		});
+
+		scopeByDocente = vista.reduce((acc, row) => {
+			const docenteId = row?.ID_DOCENTE ? String(row.ID_DOCENTE) : null;
+			if (!docenteId) return acc;
+
+			const entry = acc.get(docenteId) || {
+				estudiantes: new Set(),
+				materias: new Set()
+			};
+
+			if (row?.ID_ESTUDIANTE) entry.estudiantes.add(String(row.ID_ESTUDIANTE));
+			if (row?.COD_ASIGNATURA != null) entry.materias.add(String(row.COD_ASIGNATURA));
+
+			acc.set(docenteId, entry);
+			return acc;
+		}, new Map());
+	}
+
 	// Helper function to compute metrics for a single docente
 	const computeMetricsForDocente = async (docenteId) => {
+		const docenteKey = String(docenteId);
+		const scope = hasVistaFilters ? scopeByDocente.get(docenteKey) : null;
+		if (hasVistaFilters && (!scope || !scope.estudiantes.size || !scope.materias.size)) {
+			return null;
+		}
+
 		// Filter evals for this docente
-		const whereClause = { id_configuracion: cfgId, docente: docenteId };
+		const whereClause = { id_configuracion: cfgId, docente: docenteKey };
+		if (scope) {
+			whereClause.estudiante = { in: Array.from(scope.estudiantes) };
+		}
 		if (codigo_materia) {
-			whereClause.codigo_materia = String(codigo_materia);
+			const codigoMateriaKey = String(codigo_materia);
+			if (scope && !scope.materias.has(codigoMateriaKey)) {
+				return null;
+			}
+			whereClause.codigo_materia = codigoMateriaKey;
+		} else if (scope) {
+			whereClause.codigo_materia = { in: Array.from(scope.materias) };
 		}
 		const evals = await localPrisma.eval.findMany({
 			where: whereClause,
@@ -1004,7 +1292,7 @@ async function getDocenteAspectMetrics({ cfg_t, docente, codigo_materia, sede, p
 		// Get all responses with aspect IDs
 		const detalles = evalIds.length ? await localPrisma.eval_det.findMany({
 			where: { eval_id: { in: evalIds } },
-			select: { a_e_id: true }
+			select: { a_e_id: true, cmt: true }
 		}) : [];
 		const aeIds = Array.from(new Set(detalles.map(d => d.a_e_id)));
 
@@ -1097,9 +1385,24 @@ async function getDocenteAspectMetrics({ cfg_t, docente, codigo_materia, sede, p
 
 	// If docente is provided, return metrics for single docente
 	if (docente) {
-		const whereClause = { id_configuracion: cfgId, docente };
+		const docenteKey = String(docente);
+		const scope = hasVistaFilters ? scopeByDocente.get(docenteKey) : null;
+		if (hasVistaFilters && (!scope || !scope.estudiantes.size || !scope.materias.size)) {
+			return { docente, codigo_materia: codigo_materia ? String(codigo_materia) : null, aspectos: [] };
+		}
+
+		const whereClause = { id_configuracion: cfgId, docente: docenteKey };
+		if (scope) {
+			whereClause.estudiante = { in: Array.from(scope.estudiantes) };
+		}
 		if (codigo_materia) {
-			whereClause.codigo_materia = String(codigo_materia);
+			const codigoMateriaKey = String(codigo_materia);
+			if (scope && !scope.materias.has(codigoMateriaKey)) {
+				return { docente, codigo_materia: codigo_materia ? String(codigo_materia) : null, aspectos: [] };
+			}
+			whereClause.codigo_materia = codigoMateriaKey;
+		} else if (scope) {
+			whereClause.codigo_materia = { in: Array.from(scope.materias) };
 		}
 		const evals = await localPrisma.eval.findMany({
 			where: whereClause,
@@ -1110,10 +1413,20 @@ async function getDocenteAspectMetrics({ cfg_t, docente, codigo_materia, sede, p
 
 		const detalles = await localPrisma.eval_det.findMany({
 			where: { eval_id: { in: evalIds } },
-			select: { a_e_id: true }
+			select: { a_e_id: true, cmt: true }
 		});
 		const aeIds = Array.from(new Set(detalles.map(d => d.a_e_id)));
 		if (!aeIds.length) return { docente, codigo_materia: codigo_materia ? String(codigo_materia) : null, aspectos: [] };
+
+		// Comentarios generales: eval.cmt_gen no vacío
+		const evalsFull = await localPrisma.eval.findMany({
+			where: { id: { in: evalIds } },
+			select: { id: true, cmt_gen: true, id_configuracion: true, estudiante: true, docente: true, codigo_materia: true }
+		});
+		// ...existing code...
+		let total_cmt_gen = evalsFull.filter(e => (e.cmt_gen || '').trim().length > 0).length;
+		if (!total_cmt_gen) total_cmt_gen = 0;
+		// ...existing code...
 
 		// Map a_e -> real aspecto and escala_id
 		const aeRecords = await localPrisma.a_e.findMany({
@@ -1144,23 +1457,30 @@ async function getDocenteAspectMetrics({ cfg_t, docente, codigo_materia, sede, p
 
 		// Aggregate per real aspecto
 		const agg = new Map();
+		// Para cada aspecto, contar comentarios (cmt no vacío)
 		for (const d of detalles) {
 			const asp = aspectoByAe.get(d.a_e_id); // This is the actual aspecto record
 			if (!asp) continue;
 			const escala = escalaByAe.get(d.a_e_id);
 			const puntaje = escala ? puntajeByEscala.get(escala) : undefined;
-			const entry = agg.get(asp.id) || { aspecto_id: asp.id, nombre: asp.nombre, count: 0, sum: 0, scores: [] };
+			const entry = agg.get(asp.id) || { aspecto_id: asp.id, nombre: asp.nombre, count: 0, sum: 0, scores: [], total_cmt: 0 };
 			entry.count += 1;
 			if (typeof puntaje === 'number') {
 				entry.sum += puntaje;
 				entry.scores.push(puntaje);
 			}
+			if ((d.cmt || '').trim().length > 0) {
+				entry.total_cmt += 1;
+			}
 			agg.set(asp.id, entry);
 		}
+		// Debug: mostrar todos los cmt de detalles
+		// ...existing code...
 
 		const aspectos = [];
 		let sumaTotal = 0;
 		let totalRespuestas = detalles.length;
+		let suma_cmt = 0;
 		const aspectAverages = [];
 		for (const entry of agg.values()) {
 			const avg = entry.scores.length ? entry.sum / entry.scores.length : null;
@@ -1173,12 +1493,16 @@ async function getDocenteAspectMetrics({ cfg_t, docente, codigo_materia, sede, p
 			if (avg != null) {
 				aspectAverages.push(avg);
 			}
+			// total_cmt ya está en entry
+			const total_cmt = entry.total_cmt || 0;
+			suma_cmt += total_cmt;
 			const item = {
 				aspecto_id: entry.aspecto_id,
 				nombre: entry.nombre,
 				total_respuestas: entry.count,
 				suma: entry.sum,
-				promedio: avg
+				promedio: avg,
+				total_cmt: total_cmt
 			};
 			aspectos.push(item);
 		}
@@ -1195,12 +1519,12 @@ async function getDocenteAspectMetrics({ cfg_t, docente, codigo_materia, sede, p
 			desviacion = Math.sqrt(variance);
 		}
 
-		// Get autoevaluacion metrics
-		const autoevaluacion = await getAutoevaluacionMetrics(docente);
+		// Get autoevaluacion metrics only when cfg_t has related pair
+		const autoevaluacion = hasCfgPair ? await getAutoevaluacionMetrics(docente) : null;
 
 		// Build response with both evaluacion and autoevaluacion
-		const PESO_ESTUDIANTES = 0.8;
-		const PESO_AUTOEVALUACION = 0.2;
+		const PESO_ESTUDIANTES = hasCfgPair ? 0.8 : 1;
+		const PESO_AUTOEVALUACION = hasCfgPair ? 0.2 : 0;
 		const ESCALA_MAXIMA = 5;
 
 		const evaluacionEstudiantes = {
@@ -1208,6 +1532,9 @@ async function getDocenteAspectMetrics({ cfg_t, docente, codigo_materia, sede, p
 			suma_total: sumaTotal,
 			total_respuestas: totalRespuestas,
 			promedio_general: promedio,
+			total_cmt: suma_cmt || 0,
+			total_cmt_gen: total_cmt_gen || 0,
+			suma_cmt: (suma_cmt || 0) + (total_cmt_gen || 0),
 			ponderado: promedio != null ? promedio * PESO_ESTUDIANTES : null,
 			desviacion: desviacion,
 			aspectos: aspectos
@@ -1221,7 +1548,9 @@ async function getDocenteAspectMetrics({ cfg_t, docente, codigo_materia, sede, p
 
 		if (codigo_materia) result.codigo_materia = String(codigo_materia);
 
-		const autoevaluacionBase = autoevaluacion || buildZeroAutoevaluacionFromAspectos(aspectos);
+		const autoevaluacionBase = hasCfgPair
+			? (autoevaluacion || buildZeroAutoevaluacionFromAspectos(aspectos))
+			: { suma_total: 0, total_respuestas: 0, promedio_general: 0, aspectos: [] };
 		const autoevaluacionDocente = {
 			peso: PESO_AUTOEVALUACION,
 			suma_total: autoevaluacionBase.suma_total,
@@ -1231,9 +1560,17 @@ async function getDocenteAspectMetrics({ cfg_t, docente, codigo_materia, sede, p
 			aspectos: autoevaluacionBase.aspectos
 		};
 
-		result.autoevaluacion_docente = autoevaluacionDocente;
+		   // Only include autoevaluacion_docente if it is not the default zero object
+		   const isZeroAutoevaluacion = autoevaluacionDocente.peso === 0 &&
+			   autoevaluacionDocente.suma_total === 0 &&
+			   autoevaluacionDocente.total_respuestas === 0 &&
+			   autoevaluacionDocente.promedio_general === 0 &&
+			   autoevaluacionDocente.ponderado === 0 &&
+			   Array.isArray(autoevaluacionDocente.aspectos) && autoevaluacionDocente.aspectos.length === 0;
+		   if (!isZeroAutoevaluacion) {
+			   result.autoevaluacion_docente = autoevaluacionDocente;
+		   }
 
-		// Calculate final weighted score
 		const ponderadoEstudiantes = evaluacionEstudiantes.ponderado;
 		const ponderadoAutoevaluacion = autoevaluacionDocente.ponderado;
 
@@ -1243,32 +1580,21 @@ async function getDocenteAspectMetrics({ cfg_t, docente, codigo_materia, sede, p
 			};
 		}
 
-		return result;
+		return roundDecimals(result);
 	}
 
 	// If docente is not provided, aggregate metrics from all docentes
-  // Apply filters to get the filtered universe of docentes
-  let docentesList = [];
-  const hasFilters = Boolean(sede || periodo || programa || semestre || grupo);
-
-  if (hasFilters) {
-    // Use vista_academica_insitus to get filtered docentes
-    const whereVista = buildVistaWhere({ sede, periodo, programa, semestre, grupo });
-    const vista = await userPrisma.vista_academica_insitus.findMany({
-      where: whereVista,
-      select: { ID_DOCENTE: true },
-      distinct: ['ID_DOCENTE']
-    });
-    docentesList = Array.from(new Set(vista.map(v => v.ID_DOCENTE).filter(Boolean)));
-  } else {
-    // No filters, get all docentes
-    const allDocentesEvals = await localPrisma.eval.findMany({
-      where: { id_configuracion: cfgId },
-      select: { docente: true },
-      distinct: ['docente']
-    });
-    docentesList = Array.from(new Set(allDocentesEvals.map(e => e.docente).filter(Boolean)));
-  }
+	let docentesList = [];
+	if (hasVistaFilters) {
+		docentesList = Array.from(scopeByDocente.keys());
+	} else {
+		const allDocentesEvals = await localPrisma.eval.findMany({
+			where: { id_configuracion: cfgId },
+			select: { docente: true },
+			distinct: ['docente']
+		});
+		docentesList = Array.from(new Set(allDocentesEvals.map(e => e.docente).filter(Boolean)));
+	}
 	// Compute metrics for each docente
 	const resultsByDocente = [];
 	for (const doc of docentesList) {
@@ -1317,21 +1643,87 @@ async function getDocenteAspectMetrics({ cfg_t, docente, codigo_materia, sede, p
 		agregadoDesviacion = Math.sqrt(variance);
 	}
 
-	const aspectosFinales = Array.from(agregadoAspectos.values()).map(asp => ({
-		...asp,
-		promedio: asp.total_respuestas ? asp.suma / asp.total_respuestas : null
-	}));
+	// Calcular comentarios agregados de manera global (no por docente)
+	// Buscar todos los evals y eval_det de la configuración
+	       let total_cmt = 0;
+	       let total_cmt_gen = 0;
+	       let suma_cmt = 0;
+	       // Buscar todos los evals de la configuración
+	       const allEvals = await localPrisma.eval.findMany({
+		       where: { id_configuracion: cfgId },
+		       select: { id: true, cmt_gen: true }
+	       });
+	       // Contar comentarios generales (cmt_gen)
+	       total_cmt_gen = allEvals.reduce((acc, e) => acc + (e.cmt_gen && e.cmt_gen.trim() ? 1 : 0), 0);
+	       // Buscar todos los eval_det de esos evals
+	       const allEvalIds = allEvals.map(e => e.id);
+	       let allDetalles = [];
+	       if (allEvalIds.length) {
+		       allDetalles = await localPrisma.eval_det.findMany({
+			       where: { eval_id: { in: allEvalIds } },
+			       select: { a_e_id: true, cmt: true }
+		       });
+	       }
+	       // Map a_e_id to aspecto_id
+	       let aspectoIdByAeId = new Map();
+	       if (allDetalles.length) {
+		       const aeIds = Array.from(new Set(allDetalles.map(d => d.a_e_id)));
+		       if (aeIds.length) {
+			       const aeRecords = await localPrisma.a_e.findMany({
+				       where: { id: { in: aeIds } },
+				       include: {
+					       cfg_a: {
+						       include: {
+							       ca_map: {
+								       include: { aspecto: true }
+							       }
+						       }
+					       }
+				       }
+			       });
+			       for (const r of aeRecords) {
+				       if (r && r.cfg_a && r.cfg_a.ca_map && r.cfg_a.ca_map.aspecto) {
+					       aspectoIdByAeId.set(r.id, r.cfg_a.ca_map.aspecto.id);
+				       }
+			       }
+		       }
+	       }
+	       // Contar comentarios por aspecto_id y total
+	       let aspectoCmtMap = new Map();
+	       for (const det of allDetalles) {
+		       if (det.cmt && det.cmt.trim()) {
+			       total_cmt += 1;
+			       const aspectoId = aspectoIdByAeId.get(det.a_e_id);
+			       if (aspectoId) {
+				       if (!aspectoCmtMap.has(aspectoId)) aspectoCmtMap.set(aspectoId, 0);
+				       aspectoCmtMap.set(aspectoId, aspectoCmtMap.get(aspectoId) + 1);
+			       }
+		       }
+	       }
+	       suma_cmt = total_cmt + total_cmt_gen;
+	       // Actualizar aspectosFinales: solo incluir total_cmt por aspecto (no total_cmt_gen ni suma_cmt)
+	       const aspectosFinales = Array.from(agregadoAspectos.values()).map(asp => ({
+		       aspecto_id: asp.aspecto_id,
+		       nombre: asp.nombre,
+		       total_respuestas: asp.total_respuestas,
+		       suma: asp.suma,
+		       promedio: asp.total_respuestas ? asp.suma / asp.total_respuestas : null,
+		       total_cmt: aspectoCmtMap.get(asp.aspecto_id) || 0
+	       }));
 
-	const PESO_ESTUDIANTES = 0.8;
-	const PESO_AUTOEVALUACION = 0.2;
+	const PESO_ESTUDIANTES = hasCfgPair ? 0.8 : 1;
+	const PESO_AUTOEVALUACION = hasCfgPair ? 0.2 : 0;
 	const ESCALA_MAXIMA = 5;
 
-	const autoevaluacion = await getAutoevaluacionMetricsForDocentes(docentesList);
+	const autoevaluacion = hasCfgPair ? await getAutoevaluacionMetricsForDocentes(docentesList) : null;
 	const evaluacionEstudiantes = {
 		peso: PESO_ESTUDIANTES,
 		suma_total: agregadoSumaTotal,
 		total_respuestas: agregadoTotalRespuestas,
 		promedio_general: agregadoPromedio,
+		total_cmt: total_cmt,
+		total_cmt_gen: total_cmt_gen,
+		suma_cmt: total_cmt + total_cmt_gen,
 		ponderado: agregadoPromedio != null ? agregadoPromedio * PESO_ESTUDIANTES : null,
 		desviacion: agregadoDesviacion,
 		aspectos: aspectosFinales
@@ -1343,7 +1735,9 @@ async function getDocenteAspectMetrics({ cfg_t, docente, codigo_materia, sede, p
 		evaluacion_estudiantes: evaluacionEstudiantes
 	};
 
-	const autoevaluacionBase = autoevaluacion || buildZeroAutoevaluacionFromAspectos(aspectosFinales);
+	const autoevaluacionBase = hasCfgPair
+		? (autoevaluacion || buildZeroAutoevaluacionFromAspectos(aspectosFinales))
+		: { suma_total: 0, total_respuestas: 0, promedio_general: 0, aspectos: [] };
 	const autoevaluacionDocente = {
 		peso: PESO_AUTOEVALUACION,
 		suma_total: autoevaluacionBase.suma_total,
@@ -1353,42 +1747,45 @@ async function getDocenteAspectMetrics({ cfg_t, docente, codigo_materia, sede, p
 		aspectos: autoevaluacionBase.aspectos
 	};
 
-	result.autoevaluacion_docente = autoevaluacionDocente;
+	       // Only include autoevaluacion_docente if it is not the default zero object (same logic as single-docente branch)
+	       const isZeroAutoevaluacion = autoevaluacionDocente.peso === 0 &&
+		       autoevaluacionDocente.suma_total === 0 &&
+		       autoevaluacionDocente.total_respuestas === 0 &&
+		       autoevaluacionDocente.promedio_general === 0 &&
+		       autoevaluacionDocente.ponderado === 0 &&
+		       Array.isArray(autoevaluacionDocente.aspectos) && autoevaluacionDocente.aspectos.length === 0;
+	       if (!isZeroAutoevaluacion) {
+		       result.autoevaluacion_docente = autoevaluacionDocente;
+	       }
 
-	if (evaluacionEstudiantes.ponderado != null && autoevaluacionDocente.ponderado != null) {
-		result.resultado_final = {
-			nota_final_ponderada: evaluacionEstudiantes.ponderado + autoevaluacionDocente.ponderado
-		};
-	}
+	       if (evaluacionEstudiantes.ponderado != null && autoevaluacionDocente.ponderado != null) {
+		       result.resultado_final = {
+			       nota_final_ponderada: evaluacionEstudiantes.ponderado + autoevaluacionDocente.ponderado
+		       };
+	       }
 
-	return result;
+	       return roundDecimals(result);
 }
 
-async function getDocenteMateriaMetrics({ cfg_t, docente, codigo_materia, sede, periodo, programa, semestre, grupo }) {
+async function getDocenteMateriaMetrics({ cfg_t, docente, codigo_materia, sede, periodo, facultad, programa, semestre, grupo }) {
 	const cfgId = Number(cfg_t);
 	if (!cfgId) throw new Error('cfg_t is required');
 	if (!docente) throw new Error('docente is required');
 
-	// Build filtered universe of courses (per docente) — raw SQL to support extra columns
-	// (ASIGNATURA, etc.) that may exist in the view but are not in the Prisma schema
-	const sqlConds1 = ["DOCENTE != 'DOCENTE SIN ASIGNAR'", 'ID_DOCENTE = ?'];
-	const sqlParams1 = [docente];
-	if (sede) { sqlConds1.push('NOMBRE_SEDE = ?'); sqlParams1.push(sede); }
-	if (periodo) { sqlConds1.push('PERIODO = ?'); sqlParams1.push(periodo); }
-	if (programa) { sqlConds1.push('NOM_PROGRAMA = ?'); sqlParams1.push(programa); }
-	if (semestre) { sqlConds1.push('SEMESTRE = ?'); sqlParams1.push(semestre); }
-	if (grupo) { sqlConds1.push('GRUPO = ?'); sqlParams1.push(grupo); }
+	// Build filtered universe of courses (per docente)
+	const whereVista = buildVistaWhere({ sede, periodo, facultad, programa, semestre, grupo });
+	whereVista.ID_DOCENTE = docente;
 	if (codigo_materia) {
+		// COD_ASIGNATURA is INT, convert string to number
 		const codigoMatNum = Number(codigo_materia);
 		if (!isNaN(codigoMatNum)) {
-			sqlConds1.push('COD_ASIGNATURA = ?');
-			sqlParams1.push(codigoMatNum);
+			whereVista.COD_ASIGNATURA = codigoMatNum;
 		}
 	}
-	const cursos = await userPrisma.$queryRawUnsafe(
-		`SELECT * FROM vista_academica_insitus WHERE ${sqlConds1.join(' AND ')}`,
-		...sqlParams1
-	);
+	const cursos = await userPrisma.vista_academica_insitus.findMany({
+		where: whereVista,
+		select: { COD_ASIGNATURA: true, ASIGNATURA: true, ID_ESTUDIANTE: true, DOCENTE: true, GRUPO: true, NOM_PROGRAMA: true, SEMESTRE: true }
+	});
 	if (!cursos.length) return { docente, materias: [] };
 
 	const nombreDocente = cursos.length > 0 ? cursos[0].DOCENTE : null;
@@ -1431,9 +1828,9 @@ async function getDocenteMateriaMetrics({ cfg_t, docente, codigo_materia, sede, 
 			select: { id: true, estudiante: true }
 		});
 		const evalIds = evals.map(e => e.id);
-		const detalles = evalIds.length ? await localPrisma.eval_det.findMany({ where: { eval_id: { in: evalIds } }, select: { eval_id: true, a_e_id: true } }) : [];
-		const evalsWithResponses = new Set(detalles.map(d => d.eval_id));
-		const totalRealizadas = evals.filter(e => evalsWithResponses.has(e.id)).length;
+		const detalles = evalIds.length ? await localPrisma.eval_det.findMany({ where: { eval_id: { in: evalIds } }, select: { eval_id: true, a_e_id: true, cmt: true } }) : [];
+		const evalsWithResponses = new Set(detalles.map(d => String(d.eval_id)));
+		const totalRealizadas = evals.filter(e => evalsWithResponses.has(String(e.id))).length;
 
 		// scoring via a_e -> cfg_e
 		const aeIds = Array.from(new Set(detalles.map(d => d.a_e_id)));
@@ -1441,12 +1838,14 @@ async function getDocenteMateriaMetrics({ cfg_t, docente, codigo_materia, sede, 
 		let promedioGeneral = null;
 		let desviacionGeneral = null;
 		let totalAspectos = aeIds.length;
+		let escalaByAe = new Map();
+		let puntajeByEscala = new Map();
 		if (aeIds.length) {
 			const aeRecords = await localPrisma.a_e.findMany({ where: { id: { in: aeIds } }, select: { id: true, escala_id: true } });
-			const escalaByAe = new Map(aeRecords.map(r => [r.id, r.escala_id]));
+			escalaByAe = new Map(aeRecords.map(r => [r.id, r.escala_id]));
 			const cfgEIds = Array.from(new Set(aeRecords.map(r => r.escala_id).filter(Boolean)));
 			const cfgE = await localPrisma.cfg_e.findMany({ where: { id: { in: cfgEIds } }, select: { id: true, puntaje: true } });
-			const puntajeByEscala = new Map(cfgE.map(c => [c.id, Number(c.puntaje)]));
+			puntajeByEscala = new Map(cfgE.map(c => [c.id, Number(c.puntaje)]));
 			// Build per-response scores to compute promedio/desviacion
 			const scores = [];
 			for (const d of detalles) {
@@ -1481,14 +1880,15 @@ async function getDocenteMateriaMetrics({ cfg_t, docente, codigo_materia, sede, 
 		// Calculate metrics per grupo
 		const grupos = [];
 		for (const { grupo, estudiantes: grupoEstudiantes } of byGrupo.values()) {
-			const grupoEvalsIds = evals.filter(e => grupoEstudiantes.has(e.estudiante)).map(e => e.id);
-			const grupoDetalles = grupoEvalsIds.length ? detalles.filter(d => {
-				const evalWithDetail = evals.find(e => e.id === d.eval_id);
-				return evalWithDetail && grupoEstudiantes.has(evalWithDetail.estudiante);
-			}) : [];
+			const grupoEvals = evals.filter((e) => grupoEstudiantes.has(e.estudiante));
+			const grupoEvalsIds = grupoEvals.map((e) => String(e.id));
+			const grupoEvalsIdSet = new Set(grupoEvalsIds);
+			const grupoDetalles = grupoEvalsIds.length
+				? detalles.filter((d) => grupoEvalsIdSet.has(String(d.eval_id)))
+				: [];
 			
-			const grupoEvalsWithResponses = new Set(grupoDetalles.map(d => d.eval_id));
-			const grupoTotalRealizadas = grupoEvalsIds.filter(id => grupoEvalsWithResponses.has(id)).length;
+			const grupoEvalsWithResponses = new Set(grupoDetalles.map((d) => String(d.eval_id)));
+			const grupoTotalRealizadas = grupoEvals.filter((e) => grupoEvalsWithResponses.has(String(e.id))).length;
 
 			const grupoAeIds = Array.from(new Set(grupoDetalles.map(d => d.a_e_id)));
 			let grupoSuma = 0;
@@ -1496,13 +1896,8 @@ async function getDocenteMateriaMetrics({ cfg_t, docente, codigo_materia, sede, 
 			let grupoDesviacionGeneral = null;
 			let grupoTotalAspectos = grupoAeIds.length;
 			
-			if (grupoAeIds.length && aeIds.length) {
+			if (grupoAeIds.length && escalaByAe.size) {
 				const grupoScores = [];
-				const aeRecords = await localPrisma.a_e.findMany({ where: { id: { in: aeIds } }, select: { id: true, escala_id: true } });
-				const escalaByAe = new Map(aeRecords.map(r => [r.id, r.escala_id]));
-				const cfgEIds = Array.from(new Set(aeRecords.map(r => r.escala_id).filter(Boolean)));
-				const cfgE = await localPrisma.cfg_e.findMany({ where: { id: { in: cfgEIds } }, select: { id: true, puntaje: true } });
-				const puntajeByEscala = new Map(cfgE.map(c => [c.id, Number(c.puntaje)]));
 				
 				for (const d of grupoDetalles) {
 					const esc = escalaByAe.get(d.a_e_id);
@@ -1524,13 +1919,8 @@ async function getDocenteMateriaMetrics({ cfg_t, docente, codigo_materia, sede, 
 			const grupoTotalEvaluaciones = grupoEstudiantes.size;
 			const grupoTotalPendientes = Math.max(grupoTotalEvaluaciones - grupoTotalRealizadas, 0);
 			const grupoPorcentajeCumplimiento = grupoTotalEvaluaciones ? (grupoTotalRealizadas / grupoTotalEvaluaciones) * 100 : 0;
-			const grupoTotalEvaluacionesRegistradas = await localPrisma.eval.count({ 
-				where: { id_configuracion: cfgId, docente, codigo_materia: codigo } 
-			});
-			const grupoTotalEstudiantesRegistrados = (await localPrisma.eval.findMany({
-				where: { id_configuracion: cfgId, docente, codigo_materia: codigo },
-				select: { estudiante: true }
-			})).filter(e => grupoEstudiantes.has(e.estudiante)).reduce((set, e) => {
+			const grupoTotalEvaluacionesRegistradas = grupoEvals.length;
+			const grupoTotalEstudiantesRegistrados = grupoEvals.reduce((set, e) => {
 				if (e.estudiante) set.add(e.estudiante);
 				return set;
 			}, new Set()).size;
@@ -1591,31 +1981,23 @@ async function getDocenteMateriaMetrics({ cfg_t, docente, codigo_materia, sede, 
 	return { docente, nombre_docente: nombreDocente, materias };
 }
 
-async function getDocenteMateriaCompletion({ cfg_t, docente, codigo_materia, sede, periodo, programa, semestre, grupo }) {
+async function getDocenteMateriaCompletion({ cfg_t, docente, codigo_materia, sede, periodo, facultad, programa, semestre, grupo }) {
 	const cfgId = Number(cfg_t);
 	if (!cfgId) throw new Error('cfg_t is required');
 	if (!docente) throw new Error('docente is required');
 	if (!codigo_materia) throw new Error('codigo_materia is required');
 
-	// Raw SQL to support name columns (PRIMER_APELLIDO, etc.) that may exist in the view
-	// but are not in the Prisma schema
-	const sqlConds2 = ["DOCENTE != 'DOCENTE SIN ASIGNAR'", 'ID_DOCENTE = ?'];
-	const sqlParams2 = [docente];
-	if (sede) { sqlConds2.push('NOMBRE_SEDE = ?'); sqlParams2.push(sede); }
-	if (periodo) { sqlConds2.push('PERIODO = ?'); sqlParams2.push(periodo); }
-	if (programa) { sqlConds2.push('NOM_PROGRAMA = ?'); sqlParams2.push(programa); }
-	if (semestre) { sqlConds2.push('SEMESTRE = ?'); sqlParams2.push(semestre); }
-	if (grupo) { sqlConds2.push('GRUPO = ?'); sqlParams2.push(grupo); }
+	const whereVista = buildVistaWhere({ sede, periodo, facultad, programa, semestre, grupo });
+	whereVista.ID_DOCENTE = docente;
 	const codigoMatNum = Number(codigo_materia);
 	if (!isNaN(codigoMatNum)) {
-		sqlConds2.push('COD_ASIGNATURA = ?');
-		sqlParams2.push(codigoMatNum);
+		whereVista.COD_ASIGNATURA = codigoMatNum;
 	}
 
-	const vista = await userPrisma.$queryRawUnsafe(
-		`SELECT * FROM vista_academica_insitus WHERE ${sqlConds2.join(' AND ')}`,
-		...sqlParams2
-	);
+	const vista = await userPrisma.vista_academica_insitus.findMany({
+		where: whereVista,
+		select: { ID_ESTUDIANTE: true, PRIMER_APELLIDO: true, SEGUNDO_APELLIDO: true, PRIMER_NOMBRE: true, SEGUNDO_NOMBRE: true, GRUPO: true, DOCENTE: true }
+	});
 
 	// Group students by GRUPO
 	const byGrupo = new Map();
@@ -1640,7 +2022,7 @@ async function getDocenteMateriaCompletion({ cfg_t, docente, codigo_materia, sed
 		select: { id: true, estudiante: true }
 	});
 	const evalIds = evals.map(e => e.id);
-	const det = evalIds.length ? await localPrisma.eval_det.findMany({ where: { eval_id: { in: evalIds } }, select: { eval_id: true } }) : [];
+	const det = evalIds.length ? await localPrisma.eval_det.findMany({ where: { eval_id: { in: evalIds } }, select: { eval_id: true, cmt: true } }) : [];
 	const withResp = new Set(det.map(d => d.eval_id));
 	const completedIds = new Set(evals.filter(e => withResp.has(e.id)).map(e => e.estudiante).filter(Boolean));
 
@@ -1763,7 +2145,7 @@ async function getDocenteMateriaAspectMetrics({ cfg_t, docente, codigo_materia }
 
 // Metrics + comments for a docente; optional by materia
 // Filters (sede, periodo, programa, semestre, grupo) accepted for consistency
-async function getDocenteCommentsWithMetrics({ cfg_t, docente, codigo_materia, sede, periodo, programa, semestre, grupo }) {
+async function getDocenteCommentsWithMetrics({ cfg_t, docente, codigo_materia, sede, periodo, facultad, programa, semestre, grupo }) {
 	const parseJsonSafe = (text, fallback = []) => {
 		if (text == null) return fallback;
 		if (typeof text === 'object') return text;
@@ -1779,7 +2161,7 @@ async function getDocenteCommentsWithMetrics({ cfg_t, docente, codigo_materia, s
 	// Retrieve broader docente stats so we can return richer info when no evals are found
 	let docenteStats = null;
 	try {
-		docenteStats = await getDocenteStats({ cfg_t, docente, sede, periodo, programa, semestre, grupo });
+		docenteStats = await getDocenteStats({ cfg_t, docente, sede, periodo, facultad, programa, semestre, grupo });
 	} catch (err) {
 		docenteStats = null;
 	}
@@ -1821,37 +2203,24 @@ async function getDocenteCommentsWithMetrics({ cfg_t, docente, codigo_materia, s
 	});
 
 	// Cargar conclusiones/fortaleza/debilidad desde cmt_ai.
-	// Compatibilidad: algunos clientes Prisma no exponen docente/codigo_materia en cmt_ai.
-	let cmtAi = [];
-	try {
-		cmtAi = await localPrisma.cmt_ai.findMany({
-			where: {
-				cfg_t_id: cfgId,
-				docente: String(docente),
-				codigo_materia: codigo_materia ? String(codigo_materia) : undefined
-			},
-			select: { aspecto_id: true, conclusion: true, conclusion_gen: true, fortaleza: true, debilidad: true }
-		});
-	} catch (err) {
-		if (String(err?.message || '').includes('Unknown argument `docente`')) {
-			cmtAi = await localPrisma.cmt_ai.findMany({
-				where: { cfg_t_id: cfgId },
-				select: { aspecto_id: true, conclusion: true, conclusion_gen: true, fortaleza: true, debilidad: true }
-			});
-		} else {
-			throw err;
-		}
-	}
+	// El registro consolidado (varios grupos) tiene grupo = null.
+	// Los registros por grupo tienen grupo = 'A', 'B', etc.
+	const cmtAi = await localPrisma.cmt_ai.findMany({
+		where: {
+			cfg_t_id: cfgId,
+			docente: String(docente),
+			codigo_materia: codigo_materia ? String(codigo_materia) : undefined
+		},
+		select: { grupo: true, conclusion: true, fortaleza: true, debilidad: true }
+	});
+
+	// Conclusión general: registro consolidado (grupo null) o, si solo hay uno, el único registro
+	const consolidated = cmtAi.find(c => c.grupo === null);
+	const conclusionGen = consolidated?.conclusion ?? cmtAi[0]?.conclusion ?? null;
+	const fortalezas  = parseJsonSafe(consolidated?.fortaleza  ?? cmtAi[0]?.fortaleza,  []);
+	const debilidades = parseJsonSafe(consolidated?.debilidad  ?? cmtAi[0]?.debilidad,  []);
+	// aspecto_id se ignora en esta versión; mapa vacío para compatibilidad con el return
 	const conclusionByAspect = new Map();
-	for (const c of cmtAi) {
-		if (c.aspecto_id) {
-			const existing = conclusionByAspect.get(c.aspecto_id);
-			if (!existing && c.conclusion) conclusionByAspect.set(c.aspecto_id, c.conclusion);
-		}
-	}
-	const conclusionGen = (cmtAi.find(c => c.conclusion_gen)?.conclusion_gen) || null;
-	const fortalezas = Array.from(new Set(cmtAi.flatMap(c => parseJsonSafe(c.fortaleza, [])).filter(Boolean)));
-	const debilidades = Array.from(new Set(cmtAi.flatMap(c => parseJsonSafe(c.debilidad, [])).filter(Boolean)));
 
 	const aeIds = Array.from(new Set(detalles.map(d => d.a_e_id)));
 	if (!aeIds.length) {

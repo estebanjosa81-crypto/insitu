@@ -11,6 +11,7 @@ export interface FiltrosState {
   configuracionSeleccionada: number | null
   semestreSeleccionado: string
   periodoSeleccionado: string
+  facultadSeleccionada: string
   programaSeleccionado: string
   grupoSeleccionado: string
   sedeSeleccionada: string

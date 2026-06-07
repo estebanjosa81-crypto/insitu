@@ -19,6 +19,7 @@ interface FiltrosState {
   configuracionSeleccionada: number | null;
   semestreSeleccionado: string;
   periodoSeleccionado: string;
+  facultadSeleccionada: string;
   programaSeleccionado: string;
   grupoSeleccionado: string;
   sedeSeleccionada: string;
@@ -44,6 +45,7 @@ export default function DirectorProgramaPage() {
     configuracionSeleccionada: null,
     semestreSeleccionado: "",
     periodoSeleccionado: "",
+    facultadSeleccionada: "",
     programaSeleccionado: "",
     grupoSeleccionado: "",
     sedeSeleccionada: "",

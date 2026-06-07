@@ -25,6 +25,7 @@ import MetricCards from "@/src/app/(protected)/admin/components/metric-cards";
 import RankingDocentes from "@/src/app/(protected)/admin/components/ranking-docentes";
 import { apiClient } from "@/src/api/core/apiClient";
 import type { FiltrosState } from "../types";
+import { useFiltros } from "../context/FiltrosContext";
 
 // Memoizar el componente de Filtros para evitar re-renders innecesarios
 const FiltersMemo = memo(Filtros);
@@ -77,14 +78,7 @@ export default function AdminDashboard() {
     }
   };
 
-  const [filtros, setFiltros] = useState<FiltrosState>({
-    configuracionSeleccionada: null,
-    semestreSeleccionado: "",
-    periodoSeleccionado: "",
-    programaSeleccionado: "",
-    grupoSeleccionado: "",
-    sedeSeleccionada: "",
-  });
+  const { filtros, setFiltros, limpiarFiltros } = useFiltros();
 
   const [dashboardData, setDashboardData] = useState<DashboardDataState | null>(null);
   const [loading, setLoading] = useState(false);
@@ -103,6 +97,7 @@ export default function AdminDashboard() {
           cfg_t: filtros.configuracionSeleccionada,
           ...(filtros.sedeSeleccionada && { sede: filtros.sedeSeleccionada }),
           ...(filtros.periodoSeleccionado && { periodo: filtros.periodoSeleccionado }),
+          ...(filtros.facultadSeleccionada && { facultad: filtros.facultadSeleccionada }),
           ...(filtros.programaSeleccionado && { programa: filtros.programaSeleccionado }),
           ...(filtros.semestreSeleccionado && { semestre: filtros.semestreSeleccionado }),
           ...(filtros.grupoSeleccionado && { grupo: filtros.grupoSeleccionado }),
@@ -149,6 +144,7 @@ export default function AdminDashboard() {
     filtros.configuracionSeleccionada,
     filtros.sedeSeleccionada,
     filtros.periodoSeleccionado,
+    filtros.facultadSeleccionada,
     filtros.programaSeleccionado,
     filtros.semestreSeleccionado,
     filtros.grupoSeleccionado,
@@ -157,32 +153,26 @@ export default function AdminDashboard() {
 
   const handleFiltrosChange = useCallback((nuevosFiltros: FiltrosState) => {
     setFiltros(nuevosFiltros);
-  }, []);
+  }, [setFiltros]);
 
   const handleLimpiarFiltros = useCallback(() => {
-    setFiltros({
-      ...filtros,
-      semestreSeleccionado: "",
-      periodoSeleccionado: "",
-      programaSeleccionado: "",
-      grupoSeleccionado: "",
-      sedeSeleccionada: "",
-    });
-  }, [filtros]);
+    limpiarFiltros();
+  }, [limpiarFiltros]);
 
   const handleProgramaFilterChange = useCallback((programa: string) => {
-    setFiltros(prevFiltros => ({
-      ...prevFiltros,
+    setFiltros({
+      ...filtros,
       programaSeleccionado: programa,
       semestreSeleccionado: "",
       grupoSeleccionado: "",
-    }));
-  }, []);
+    });
+  }, [filtros, setFiltros]);
 
   const metricFilters: MetricFilters = {
     cfg_t: filtros.configuracionSeleccionada || 0,
     ...(filtros.sedeSeleccionada && { sede: filtros.sedeSeleccionada }),
     ...(filtros.periodoSeleccionado && { periodo: filtros.periodoSeleccionado }),
+    ...(filtros.facultadSeleccionada && { facultad: filtros.facultadSeleccionada }),
     ...(filtros.programaSeleccionado && { programa: filtros.programaSeleccionado }),
     ...(filtros.semestreSeleccionado && { semestre: filtros.semestreSeleccionado }),
     ...(filtros.grupoSeleccionado && { grupo: filtros.grupoSeleccionado }),

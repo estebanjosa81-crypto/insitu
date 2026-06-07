@@ -7,6 +7,9 @@ const sort = require('@middlewares/http/sort');
 
 const router = Router();
 
+// POST /cfg/t/full -> crea cfg_t + scope y opcionalmente autoevaluación relacionada
+router.post('/full', ensureAuth, requireAuthorization(), controller.createCfgTFull);
+
 // GET /cfg/t -> listado de configuraciones según rol del usuario
 router.get('/r', 
   ensureAuth, 
@@ -14,6 +17,15 @@ router.get('/r',
   search({ searchFields: ['nombre', 'descripcion'], minLength: 2 }),
   sort({ defaultSortBy: 'id', defaultSortOrder: 'desc', allowedFields: ['id', 'nombre', 'fecha_inicio'] }),
   controller.getCfgTList
+);
+
+// GET /cfg/t/r/:id -> listado de configuraciones filtrando por id
+router.get('/r/:id', 
+  ensureAuth, 
+  requireAuthorization(), 
+  search({ searchFields: ['nombre', 'descripcion'], minLength: 2 }),
+  sort({ defaultSortBy: 'id', defaultSortOrder: 'desc', allowedFields: ['id', 'nombre', 'fecha_inicio'] }),
+  controller.getCfgId
 );
 
 // GET /cfg/t/:id/a-e -> aspectos y escalas relacionados via a_e
@@ -30,5 +42,6 @@ router.get('/:id/roles', ensureAuth, requireAuthorization(), controller.getRoles
 
 // GET /cfg/t/:id/evals -> evaluaciones/encuestas del usuario autenticado
 router.get('/:id/evals', ensureAuth, requireAuthorization(req => Number(req.params.id)), controller.getEvaluacionesByCfgTUser);
+
 
 module.exports = router;

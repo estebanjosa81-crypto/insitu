@@ -6,7 +6,8 @@ import {
   Users,
   FileCode,
   Download,
-  Star
+  Star,
+  Key,
 } from 'lucide-react'
 import type { SidebarMenuItem } from '../../../../../components/ui/app-sidebar'
 import { AppSidebar } from '../../../../../components/ui/app-sidebar'
@@ -45,16 +46,16 @@ const adminMenuItems: SidebarMenuItem[] = [
     description: 'Creación y edición de formularios'
   },
   {
-    href: ADMIN_ROUTES.INFORMES,
-    icon: FileText,
-    label: 'Informes',
-    description: 'Reportes evaluaciones'
-  },
-  {
     href: ADMIN_ROUTES.REPORTES,
     icon: Download,
     label: 'Reportes',
     description: 'Análisis avanzado con IA'
+  },
+  {
+    href: ADMIN_ROUTES.API_KEYS,
+    icon: Key,
+    label: 'Claves IA',
+    description: 'Gestión de API Keys de IA'
   }
 ]
 

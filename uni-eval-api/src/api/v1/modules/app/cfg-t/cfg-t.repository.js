@@ -20,6 +20,170 @@ function getMostFrequent(values) {
 }
 
 class CfgTRepository {
+
+	// Busca la configuración por id y su pareja si existe, con scopes y roles
+	async findCfgByIdWithPair(id, search, sort) {
+		// Buscar la configuración principal
+		let cfgT = await prisma.cfg_t.findUnique({
+			where: { id },
+			include: {
+				tipo_form: { select: { id: true, nombre: true } },
+				ct_map: { include: { cat_t: true, tipo: true } },
+			},
+		});
+		if (!cfgT) return [];
+
+		// Enriquecer con roles requeridos
+		const roles = await prisma.cfg_t_rol.findMany({
+			where: { cfg_t_id: id },
+			include: { rol_mix: true },
+		});
+		const rolesRequeridos = roles.map(r => ({
+			rol_mix_id: r.rol_mix?.id,
+			nombre: r.rol_mix?.nombre ?? null,
+			rol_origen_id: r.rol_mix?.rol_origen_id,
+			origen: r.rol_mix?.origen,
+		}));
+
+		// Buscar si tiene pareja (cfg_t_rel)
+		const rel = await prisma.cfg_t_rel.findFirst({
+			where: {
+				OR: [
+					{ cfg_eval_id: id },
+					{ cfg_autoeval_id: id },
+				],
+			},
+		});
+
+		// Formatear cfg_t_rel
+		let cfg_t_rel = null;
+		if (rel) {
+			cfg_t_rel = {
+				id: rel.id,
+				cfg_eval_id: rel.cfg_eval_id,
+				cfg_autoeval_id: rel.cfg_autoeval_id,
+				pareja_cfg_t_id: rel.cfg_eval_id === id ? rel.cfg_autoeval_id : rel.cfg_eval_id,
+				rol_en_rel: rel.cfg_eval_id === id ? 'EVAL' : 'AUTOEVAL',
+			};
+		}
+
+		// Formatear respuesta
+		const result = {
+			id: cfgT.id,
+			tipo_id: cfgT.tipo_id,
+			tipo_form: cfgT.tipo_form,
+			fecha_inicio: cfgT.fecha_inicio,
+			fecha_fin: cfgT.fecha_fin,
+			es_cmt_gen: cfgT.es_cmt_gen,
+			es_cmt_gen_oblig: cfgT.es_cmt_gen_oblig,
+			es_activo: cfgT.es_activo,
+			fecha_creacion: cfgT.fecha_creacion,
+			fecha_actualizacion: cfgT.fecha_actualizacion,
+			tipo_evaluacion: cfgT.ct_map
+				? {
+						id: cfgT.ct_map.id,
+						categoria: cfgT.ct_map.cat_t
+							? {
+									id: cfgT.ct_map.cat_t.id,
+									nombre: cfgT.ct_map.cat_t.nombre,
+									descripcion: cfgT.ct_map.cat_t.descripcion || null,
+								}
+							: null,
+						tipo: cfgT.ct_map.tipo
+							? {
+									id: cfgT.ct_map.tipo.id,
+									nombre: cfgT.ct_map.tipo.nombre,
+									descripcion: cfgT.ct_map.tipo.descripcion || null,
+								}
+							: null,
+					}
+				: null,
+			periodo: cfgT.periodo,
+			sede: cfgT.sede ?? null,
+			facultad: cfgT.facultad ?? null,
+			programa: cfgT.programa ?? null,
+			semestre: cfgT.semestre ?? null,
+			grupo: cfgT.grupo ?? null,
+			rolesRequeridos,
+			cfg_t_rel,
+		};
+
+		return [result];
+	}
+	
+	async createCfgTFull({ cfg_t, role_mix_ids, autoeval_role_mix_ids }) {
+		return prisma.$transaction(async tx => {
+			const cfgEval = await tx.cfg_t.create({ data: cfg_t });
+
+			await tx.cfg_t_rol.createMany({
+				data: role_mix_ids.map(rolMixId => ({
+					cfg_t_id: cfgEval.id,
+					rol_mix_id: rolMixId,
+				})),
+				skipDuplicates: true,
+			});
+
+			const mustCreateAutoeval =
+				cfg_t.tipo_form_id === 1 &&
+				cfg_t.genera_autoeval === true &&
+				[3, 4].includes(cfg_t.autoeval_tipo_form_id);
+
+			if (!mustCreateAutoeval) {
+				return {
+					cfg_eval: cfgEval,
+					cfg_autoeval: null,
+					relation: null,
+				};
+			}
+
+			const cfgAutoeval = await tx.cfg_t.create({
+				data: {
+					tipo_id: cfg_t.tipo_id,
+					tipo_form_id: cfg_t.autoeval_tipo_form_id,
+					genera_autoeval: false,
+					autoeval_tipo_form_id: null,
+					periodo: cfg_t.periodo,
+					sede: cfg_t.sede,
+					facultad: cfg_t.facultad,
+					programa: cfg_t.programa,
+					semestre: cfg_t.semestre,
+					grupo: cfg_t.grupo,
+					fecha_inicio: cfg_t.fecha_inicio,
+					fecha_fin: cfg_t.fecha_fin,
+					es_cmt_gen: cfg_t.es_cmt_gen,
+					es_cmt_gen_oblig: cfg_t.es_cmt_gen_oblig,
+					es_activo: cfg_t.es_activo,
+				},
+			});
+
+			// Usar autoeval_role_mix_ids si están disponibles, sino usar role_mix_ids
+			const autoevalRoleIds = autoeval_role_mix_ids && autoeval_role_mix_ids.length > 0 
+				? autoeval_role_mix_ids 
+				: role_mix_ids;
+
+			await tx.cfg_t_rol.createMany({
+				data: autoevalRoleIds.map(rolMixId => ({
+					cfg_t_id: cfgAutoeval.id,
+					rol_mix_id: rolMixId,
+				})),
+				skipDuplicates: true,
+			});
+
+			const relation = await tx.cfg_t_rel.create({
+				data: {
+					cfg_eval_id: cfgEval.id,
+					cfg_autoeval_id: cfgAutoeval.id,
+				},
+			});
+
+			return {
+				cfg_eval: cfgEval,
+				cfg_autoeval: cfgAutoeval,
+				relation,
+			};
+		});
+	}
+
 	async findAspectosEscalasByCfgTId(cfgTId) {
 		// Fetch cfg_t data for configuration flags and tipo_evaluacion
 		const cfgT = await prisma.cfg_t.findUnique({
@@ -330,9 +494,11 @@ class CfgTRepository {
 			results = await this.#getAllActiveCfgTs();
 		} else {
 			results = await this.#getCfgTsByUserRoles(userAppRoleIds, userAuthRoleIds);
+			results = await this.#includeRelatedCfgTs(results, userAppRoleIds, userAuthRoleIds);
 		}
 
-		if (isEstudiante) {
+		// No filtrar por fecha_fin si el usuario es admin
+		if (isEstudiante && !isAdmin) {
 			const now = new Date();
 			results = results.filter(item => {
 				if (!item?.fecha_fin) return true;
@@ -351,8 +517,121 @@ class CfgTRepository {
 		if (sort?.sortBy && sort?.sortOrder) {
 			results = this.#applySort(results, sort);
 		}
+
+		results = await this.#enrichCfgTsWithScopesAndRelation(results);
 		
 		return results;
+	}
+
+	async #includeRelatedCfgTs(cfgTs = [], userAppRoleIds = [], userAuthRoleIds = []) {
+		if (!Array.isArray(cfgTs) || cfgTs.length === 0) return cfgTs;
+
+		const cfgTIds = cfgTs
+			.map(cfg => Number(cfg?.id))
+			.filter(Boolean);
+
+		if (!cfgTIds.length) return cfgTs;
+
+		const relations = await prisma.cfg_t_rel.findMany({
+			where: {
+				OR: [
+					{ cfg_eval_id: { in: cfgTIds } },
+					{ cfg_autoeval_id: { in: cfgTIds } },
+				],
+			},
+		});
+
+		if (!relations.length) return cfgTs;
+
+		const currentIdsSet = new Set(cfgTIds.map(String));
+		const relatedIds = new Set();
+
+		for (const relation of relations) {
+			if (relation?.cfg_eval_id != null && !currentIdsSet.has(String(relation.cfg_eval_id))) {
+				relatedIds.add(relation.cfg_eval_id);
+			}
+			if (relation?.cfg_autoeval_id != null && !currentIdsSet.has(String(relation.cfg_autoeval_id))) {
+				relatedIds.add(relation.cfg_autoeval_id);
+			}
+		}
+
+		if (!relatedIds.size) return cfgTs;
+
+		const relatedCfgTs = await prisma.cfg_t.findMany({
+			where: { id: { in: Array.from(relatedIds) } },
+			include: {
+				tipo_form: {
+					select: { id: true, nombre: true }
+				},
+				ct_map: {
+					include: {
+						cat_t: true,
+						tipo: true
+					}
+				}
+			},
+		});
+
+		if (!relatedCfgTs.length) return cfgTs;
+
+		const relatedWithRoles = await this.#enrichCfgTsWithRoles(relatedCfgTs);
+
+		const userAppRoleIdsSet = new Set((userAppRoleIds || []).map(String));
+		const userAuthRoleIdsSet = new Set((userAuthRoleIds || []).map(String));
+
+		const relatedFilteredByUserRole = relatedWithRoles.filter(cfgT =>
+			cfgT.rolesRequeridos?.some(({ rol_origen_id, origen }) => {
+				const roleId = String(rol_origen_id);
+				return origen === 'APP' ? userAppRoleIdsSet.has(roleId) : userAuthRoleIdsSet.has(roleId);
+			})
+		);
+
+		return [...cfgTs, ...relatedFilteredByUserRole];
+	}
+
+	async #enrichCfgTsWithScopesAndRelation(cfgTs = []) {
+		if (!Array.isArray(cfgTs) || cfgTs.length === 0) return cfgTs;
+
+		const cfgTIds = cfgTs
+			.map(cfg => Number(cfg?.id))
+			.filter(Boolean);
+
+		if (!cfgTIds.length) {
+			return cfgTs.map(cfg => ({ ...cfg, cfg_t_rel: null }));
+		}
+
+		const relations = await prisma.cfg_t_rel.findMany({
+			where: {
+				OR: [
+					{ cfg_eval_id: { in: cfgTIds } },
+					{ cfg_autoeval_id: { in: cfgTIds } },
+				],
+			},
+		});
+
+		const relationByCfgTId = new Map();
+		for (const relation of relations) {
+			relationByCfgTId.set(relation.cfg_eval_id, {
+				id: relation.id,
+				cfg_eval_id: relation.cfg_eval_id,
+				cfg_autoeval_id: relation.cfg_autoeval_id,
+				pareja_cfg_t_id: relation.cfg_autoeval_id,
+				rol_en_rel: 'EVAL',
+			});
+
+			relationByCfgTId.set(relation.cfg_autoeval_id, {
+				id: relation.id,
+				cfg_eval_id: relation.cfg_eval_id,
+				cfg_autoeval_id: relation.cfg_autoeval_id,
+				pareja_cfg_t_id: relation.cfg_eval_id,
+				rol_en_rel: 'AUTOEVAL',
+			});
+		}
+
+		return cfgTs.map(cfg => ({
+			...cfg,
+			cfg_t_rel: relationByCfgTId.get(cfg.id) || null,
+		}));
 	}
 
 	async #getAllCfgTs() {
@@ -422,11 +701,19 @@ class CfgTRepository {
 				});
 			}
 			if (rol_mix) {
-				cfgTMap.get(cfgT.id).rolesRequeridos.push({
-					rol_mix_id: rol_mix.id,
-					rol_origen_id: rol_mix.rol_origen_id,
-					origen: rol_mix.origen,
-				});
+				const currentRoles = cfgTMap.get(cfgT.id).rolesRequeridos;
+				const alreadyExists = currentRoles.some(
+					role => role.rol_mix_id === rol_mix.id
+				);
+
+				if (!alreadyExists) {
+					currentRoles.push({
+						rol_mix_id: rol_mix.id,
+						nombre: rol_mix.nombre ?? null,
+						rol_origen_id: rol_mix.rol_origen_id,
+						origen: rol_mix.origen,
+					});
+				}
 			}
 		}
 
@@ -448,6 +735,12 @@ class CfgTRepository {
 			id: cfgT.id,
 			tipo_id: cfgT.tipo_id,
 			tipo_form: cfgT.tipo_form,
+			periodo: cfgT.periodo,
+			sede: cfgT.sede ?? null,
+			facultad: cfgT.facultad ?? null,
+			programa: cfgT.programa ?? null,
+			semestre: cfgT.semestre ?? null,
+			grupo: cfgT.grupo ?? null,
 			fecha_inicio: cfgT.fecha_inicio,
 			fecha_fin: cfgT.fecha_fin,
 			es_cmt_gen: cfgT.es_cmt_gen,
@@ -492,11 +785,19 @@ class CfgTRepository {
 				rolesMap.set(cfgTRole.cfg_t_id, []);
 			}
 			if (cfgTRole.rol_mix) {
-				rolesMap.get(cfgTRole.cfg_t_id).push({
-					rol_mix_id: cfgTRole.rol_mix.id,
-					rol_origen_id: cfgTRole.rol_mix.rol_origen_id,
-					origen: cfgTRole.rol_mix.origen,
-				});
+				const currentRoles = rolesMap.get(cfgTRole.cfg_t_id);
+				const alreadyExists = currentRoles.some(
+					role => role.rol_mix_id === cfgTRole.rol_mix.id
+				);
+
+				if (!alreadyExists) {
+					currentRoles.push({
+						rol_mix_id: cfgTRole.rol_mix.id,
+						nombre: cfgTRole.rol_mix.nombre ?? null,
+						rol_origen_id: cfgTRole.rol_mix.rol_origen_id,
+						origen: cfgTRole.rol_mix.origen,
+					});
+				}
 			}
 		}
 
@@ -559,13 +860,21 @@ class CfgTRepository {
 			include: { rol_mix: true },
 		});
 
-		return cfgTRoles.map(cfgTRol => ({
-			id: cfgTRol.id,
-			rol_mix_id: cfgTRol.rol_mix?.id ?? null,
-			rol_origen_id: cfgTRol.rol_mix?.rol_origen_id ?? null,
-			nombre: cfgTRol.rol_mix?.nombre ?? null,
-			origen: cfgTRol.rol_mix?.origen ?? null,
-		}));
+		const uniqueRoles = new Map();
+		for (const cfgTRol of cfgTRoles) {
+			if (!cfgTRol.rol_mix?.id) continue;
+			if (!uniqueRoles.has(cfgTRol.rol_mix.id)) {
+				uniqueRoles.set(cfgTRol.rol_mix.id, {
+					id: cfgTRol.id,
+					rol_mix_id: cfgTRol.rol_mix.id,
+					rol_origen_id: cfgTRol.rol_mix.rol_origen_id ?? null,
+					nombre: cfgTRol.rol_mix.nombre ?? null,
+					origen: cfgTRol.rol_mix.origen ?? null,
+				});
+			}
+		}
+
+		return Array.from(uniqueRoles.values());
 	}
 
 	async findEvaluacionesByCfgTAndUser(cfgTId, username, { isDocente, isEstudiante }) {
@@ -725,6 +1034,25 @@ class CfgTRepository {
 				semestre: getMostFrequent(data?.semestres) || null
 			};
 		});
+	}
+
+	async findScopeWithNamesByCfgTId(cfgTId) {
+		const cfgT = await prisma.cfg_t.findUnique({
+			where: { id: cfgTId },
+			select: { id: true, periodo: true, sede: true, facultad: true, programa: true, semestre: true, grupo: true },
+		});
+
+		if (!cfgT) return null;
+
+		return {
+			cfg_t_id: cfgT.id,
+			periodo: cfgT.periodo,
+			sede: cfgT.sede ?? null,
+			facultad: cfgT.facultad ?? null,
+			programa: cfgT.programa ?? null,
+			semestre: cfgT.semestre ?? null,
+			grupo: cfgT.grupo ?? null,
+		};
 	}
 }
 

@@ -203,9 +203,8 @@ export class HttpClient {
         // Si es 401 y no es un endpoint de autenticación, intentar refrescar token
         // Excluir /auth/login y /auth/refresh de reintentos automáticos
         if (response.status === 401 && !endpoint.includes('/auth/login') && !endpoint.includes('/auth/refresh') && !this.isRefreshingToken) {
-          // Verificar si no hemos excedido el máximo de reintentos
           if (this.refreshRetryCount >= this.MAX_REFRESH_RETRIES) {
-            logger.error('Máximo de reintentos de refresh alcanzado, limpiando tokens y redirigiendo a login');
+            logger.error('Máximo de reintentos de refresh alcanzado, redirigiendo a login');
             tokenManager.clearTokens();
             this.refreshRetryCount = 0;
             if (typeof window !== 'undefined') {
@@ -214,21 +213,22 @@ export class HttpClient {
             throw error;
           }
 
-          logger.info('Token inválido, intentando refrescar...', { retryCount: this.refreshRetryCount });
+          logger.info('Token inválido (401), forzando refresh...', { retryCount: this.refreshRetryCount });
           this.isRefreshingToken = true;
           this.refreshRetryCount++;
-          
+
           try {
-            const refreshed = await tokenManager.refreshTokenIfNeeded();
+            // Usar forceRefresh: el 401 garantiza que el token es inválido,
+            // sin importar lo que digan los timestamps locales.
+            const refreshed = await tokenManager.forceRefresh();
             this.isRefreshingToken = false;
-            
+
             if (refreshed) {
-              logger.info('Token refrescado, reintentando request original');
-              // Resetear el contador de reintentos si el refresh fue exitoso
+              logger.info('Token refrescado exitosamente, reintentando request');
               this.refreshRetryCount = 0;
               return this.requestApiResponse<T>(method, endpoint, options);
             } else {
-              logger.error('No se pudo refrescar el token');
+              logger.error('No se pudo refrescar el token, redirigiendo a login');
               tokenManager.clearTokens();
               this.refreshRetryCount = 0;
               if (typeof window !== 'undefined') {

@@ -104,29 +104,47 @@ class TokenManager {
    */
   isRefreshTokenExpired(): boolean {
     const refreshExpiresAt = localStorage.getItem('refreshTokenExpiresAt');
-    if (!refreshExpiresAt) return true;
+    // Si no hay fecha guardada pero hay refresh token, asumir válido
+    if (!refreshExpiresAt) return false;
 
     const expirationTime = new Date(refreshExpiresAt).getTime();
     return Date.now() > expirationTime;
   }
 
   /**
-   * Refrescar token automáticamente
+   * Refrescar token automáticamente (solo si está por expirar o expirado)
    */
   async refreshTokenIfNeeded(): Promise<boolean> {
+    if (this.isRefreshing && this.refreshPromise) {
+      return this.refreshPromise;
+    }
+
+    if (!this.isTokenExpiringSoon() && !this.isTokenExpired()) {
+      return true;
+    }
+
+    return this.forceRefresh();
+  }
+
+  /**
+   * Forzar refresh del token sin verificar timestamps.
+   * Usar cuando se recibe un 401 o se sabe que el token es inválido.
+   */
+  async forceRefresh(): Promise<boolean> {
     // Si ya hay un refresh en progreso, esperar ese
     if (this.isRefreshing && this.refreshPromise) {
       return this.refreshPromise;
     }
 
-    // Si el token no necesita refresh, retornar true
-    if (!this.isTokenExpiringSoon() && !this.isTokenExpired()) {
-      return true;
-    }
-
     const refreshToken = this.getRefreshToken();
     if (!refreshToken) {
       logger.warn('No hay refresh token disponible');
+      return false;
+    }
+
+    // Verificar que el refresh token no haya expirado
+    if (this.isRefreshTokenExpired()) {
+      logger.warn('Refresh token expirado, no se puede renovar sesión');
       return false;
     }
 
@@ -245,6 +263,7 @@ class TokenManager {
     this.backgroundRefreshInterval = setInterval(async () => {
       try {
         if (!this.isRefreshing && this.isTokenExpiringSoon()) {
+          if (!this.getRefreshToken()) return; // sin refresh token no se puede renovar
           logger.debug('Token expirando pronto, refrescando en background...');
           await this.refreshTokenIfNeeded();
         }

@@ -6,7 +6,7 @@ import {
   DialogContent,
   DialogHeader,
   DialogTitle,
-  DialogFooter
+  DialogFooter,
 } from "@/components/ui/dialog"
 import {
   Select,
@@ -17,18 +17,19 @@ import {
 } from "@/components/ui/select"
 import { Card, CardContent } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
-import { GraduationCap, Edit3, Plus, AlertCircle, User, Loader2, BookOpen } from "lucide-react"
+import { GraduationCap, Edit3, Plus, AlertCircle, User, Loader2, MapPin, BookOpen, Users, Building2, Calendar } from "lucide-react"
 import { useToast } from "@/hooks/use-toast"
+import { filterService } from "@/src/api/services/filter/filter.service"
 import {
-  progService,
-  userProgService,
   userRolService,
-  type Prog,
+  userProgService,
   type UserProg,
   type UserRolWithDatalogin,
 } from "@/src/api/services/app/rol.service"
 
-type EditableUserProg = Partial<UserProg> & Pick<UserProg, "user_rol_id" | "prog_id">
+// ─── Types ────────────────────────────────────────────────────────────────────
+
+type EditableUserProg = Partial<UserProg> & Pick<UserProg, "user_rol_id" | "periodo">
 
 interface ModalUserProgProps {
   isOpen: boolean
@@ -37,408 +38,446 @@ interface ModalUserProgProps {
   onSuccess: () => void
 }
 
-export function ModalUserProg({
-  isOpen,
-  onClose,
-  userProg,
-  onSuccess
-}: ModalUserProgProps) {
-  const { toast } = useToast();
+// ─── Helpers ──────────────────────────────────────────────────────────────────
 
-  const [formData, setFormData] = useState({
-    userRolId: 0,
-    progId: 0
+const TODOS = "__todos__"
+
+const normalizeStrings = (response: unknown): string[] => {
+  if (Array.isArray(response)) {
+    if (response.every((v) => typeof v === "string")) return response
+  }
+  const data = (response as any)?.data
+  if (Array.isArray(data)) return data.filter((v) => typeof v === "string")
+  return []
+}
+
+// ─── Sub-component: Cascade Select ───────────────────────────────────────────
+
+function CascadeSelect({
+  icon: Icon,
+  label,
+  value,
+  placeholder,
+  options,
+  disabled,
+  required,
+  error,
+  onChange,
+}: {
+  icon: React.ElementType
+  label: string
+  value: string
+  placeholder: string
+  options: string[]
+  disabled?: boolean
+  required?: boolean
+  error?: string
+  onChange: (value: string) => void
+}) {
+  return (
+    <div className="space-y-1.5">
+      <Label className="text-sm font-medium flex items-center gap-1.5">
+        <Icon className="h-4 w-4 text-primary" />
+        {label}
+        {required && <span className="text-destructive">*</span>}
+      </Label>
+      <Select
+        value={value || TODOS}
+        onValueChange={(v) => onChange(v === TODOS ? "" : v)}
+        disabled={disabled}
+      >
+        <SelectTrigger className={error ? "border-destructive" : ""}>
+          <SelectValue placeholder={placeholder} />
+        </SelectTrigger>
+        <SelectContent>
+          {!required && (
+            <SelectItem value={TODOS} className="italic text-muted-foreground">
+              {placeholder}
+            </SelectItem>
+          )}
+          {required && !value && (
+            <SelectItem value={TODOS} className="italic text-muted-foreground" disabled>
+              {placeholder}
+            </SelectItem>
+          )}
+          {options.map((opt) => (
+            <SelectItem key={opt} value={opt}>
+              {opt}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      {error && (
+        <div className="flex items-center gap-1 text-sm text-destructive">
+          <AlertCircle className="h-3 w-3" />
+          {error}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ─── Main Modal ───────────────────────────────────────────────────────────────
+
+export function ModalUserProg({ isOpen, onClose, userProg, onSuccess }: ModalUserProgProps) {
+  const { toast } = useToast()
+
+  const [userRolId, setUserRolId] = useState(0)
+  const [scope, setScope] = useState({
+    periodo: "",
+    sede: "",
+    facultad: "",
+    programa: "",
+    semestre: "",
+    grupo: "",
   })
 
   const [userRoles, setUserRoles] = useState<UserRolWithDatalogin[]>([])
-  const [programas, setProgramas] = useState<Prog[]>([])
   const [isLoadingUserRoles, setIsLoadingUserRoles] = useState(false)
-  const [isLoadingProgramas, setIsLoadingProgramas] = useState(false)
   const [isLoading, setIsLoading] = useState(false)
-  const [errors, setErrors] = useState<{[key: string]: string}>({})
+  const [errors, setErrors] = useState<Record<string, string>>({})
 
-  // Cargar usuarios con roles
+  // Filter options
+  const [periodos, setPeriodos] = useState<string[]>([])
+  const [sedes, setSedes] = useState<string[]>([])
+  const [facultades, setFacultades] = useState<string[]>([])
+  const [programas, setProgramas] = useState<string[]>([])
+  const [semestres, setSemestres] = useState<string[]>([])
+  const [grupos, setGrupos] = useState<string[]>([])
+
+  // ─── Load user roles ────────────────────────────────────────────────────
+
   const loadUserRoles = useCallback(async () => {
     setIsLoadingUserRoles(true)
     try {
       const response = await userRolService.getUserRoles()
-      const userRolesData = response.data || []
-      setUserRoles(userRolesData)
-    } catch (error: any) {
-      const errorMessage = error?.message || "Error al cargar los usuarios"
-      toast({
-        title: "Error",
-        description: errorMessage,
-        variant: "destructive"
-      })
+      setUserRoles(response.data || [])
+    } catch {
+      toast({ title: "Error", description: "No se pudieron cargar los usuarios", variant: "destructive" })
       setUserRoles([])
     } finally {
       setIsLoadingUserRoles(false)
     }
   }, [toast])
 
-  // Cargar programas
-  const loadProgramas = useCallback(async () => {
-    setIsLoadingProgramas(true)
-    try {
-      const response = await progService.getAll({ page: 1, limit: 1000 })
-      const programasData = response.data?.data || []
-      setProgramas(programasData)
-    } catch (error: any) {
-      const errorMessage = error?.message || "Error al cargar los programas"
-      toast({
-        title: "Error",
-        description: errorMessage,
-        variant: "destructive"
+  // ─── Init effect ────────────────────────────────────────────────────────
+
+  useEffect(() => {
+    if (!isOpen) return
+    loadUserRoles()
+    filterService.getPeriodos().then((r) => setPeriodos(normalizeStrings(r))).catch(() => setPeriodos([]))
+
+    if (userProg) {
+      setUserRolId(userProg.user_rol_id)
+      setScope({
+        periodo: userProg.periodo ?? "",
+        sede: userProg.sede ?? "",
+        facultad: userProg.facultad ?? "",
+        programa: userProg.programa ?? "",
+        semestre: userProg.semestre ?? "",
+        grupo: userProg.grupo ?? "",
       })
-      setProgramas([])
-    } finally {
-      setIsLoadingProgramas(false)
-    }
-  }, [toast])
-
-  // Cargar datos cuando se abre el modal
-  useEffect(() => {
-    if (isOpen) {
-      loadUserRoles()
-      loadProgramas()
-    }
-  }, [isOpen, loadUserRoles, loadProgramas])
-
-  // Resetear formulario cuando se abre/cierra
-  useEffect(() => {
-    if (isOpen) {
-      if (userProg) {
-        // Modo edición
-        setFormData({
-          userRolId: userProg.user_rol_id,
-          progId: userProg.prog_id
-        })
-      } else {
-        // Modo creación
-        setFormData({ userRolId: 0, progId: 0 })
-      }
     } else {
-      // Limpiar todo al cerrar
-      setFormData({ userRolId: 0, progId: 0 })
+      setUserRolId(0)
+      setScope({ periodo: "", sede: "", facultad: "", programa: "", semestre: "", grupo: "" })
     }
     setErrors({})
-  }, [userProg, isOpen])
+  }, [isOpen, userProg, loadUserRoles])
 
-  const validateForm = () => {
-    const newErrors: {[key: string]: string} = {}
+  // ─── Cascade effects ────────────────────────────────────────────────────
 
-    if (formData.userRolId === 0) {
-      newErrors.userRolId = "Debe seleccionar un usuario"
-    }
+  // 1: periodo → sedes
+  useEffect(() => {
+    if (!isOpen || !scope.periodo) { setSedes([]); return }
+    filterService.getSedes(scope.periodo).then((r) => setSedes(normalizeStrings(r))).catch(() => setSedes([]))
+  }, [isOpen, scope.periodo])
 
-    if (formData.progId === 0) {
-      newErrors.progId = "Debe seleccionar un programa"
-    }
+  // 2: sede → facultades
+  useEffect(() => {
+    if (!isOpen || !scope.sede) { setFacultades([]); return }
+    filterService.getFacultades(scope.sede, scope.periodo || undefined)
+      .then((r) => setFacultades(normalizeStrings(r))).catch(() => setFacultades([]))
+  }, [isOpen, scope.periodo, scope.sede])
 
-    setErrors(newErrors)
-    return Object.keys(newErrors).length === 0
+  // 3: facultad → programas
+  useEffect(() => {
+    if (!isOpen || !scope.facultad) { setProgramas([]); return }
+    filterService.getProgramas(scope.periodo || undefined, scope.sede || undefined, scope.facultad)
+      .then((r) => setProgramas(normalizeStrings(r))).catch(() => setProgramas([]))
+  }, [isOpen, scope.periodo, scope.sede, scope.facultad])
+
+  // 4: programa → semestres
+  useEffect(() => {
+    if (!isOpen || !scope.programa) { setSemestres([]); return }
+    filterService.getSemestres(scope.periodo || undefined, scope.sede || undefined, scope.facultad || undefined, scope.programa)
+      .then((r) => setSemestres(normalizeStrings(r))).catch(() => setSemestres([]))
+  }, [isOpen, scope.periodo, scope.sede, scope.facultad, scope.programa])
+
+  // 5: semestre → grupos
+  useEffect(() => {
+    if (!isOpen || !scope.semestre) { setGrupos([]); return }
+    filterService.getGrupos(scope.periodo || undefined, scope.sede || undefined, scope.facultad || undefined, scope.programa || undefined, scope.semestre)
+      .then((r) => setGrupos(normalizeStrings(r))).catch(() => setGrupos([]))
+  }, [isOpen, scope.periodo, scope.sede, scope.facultad, scope.programa, scope.semestre])
+
+  // ─── Scope field change with cascade reset ──────────────────────────────
+
+  const setScopeField = (field: keyof typeof scope, value: string) => {
+    setScope((prev) => {
+      const next = { ...prev, [field]: value }
+      if (field === "periodo") { next.sede = ""; next.facultad = ""; next.programa = ""; next.semestre = ""; next.grupo = "" }
+      else if (field === "sede") { next.facultad = ""; next.programa = ""; next.semestre = ""; next.grupo = "" }
+      else if (field === "facultad") { next.programa = ""; next.semestre = ""; next.grupo = "" }
+      else if (field === "programa") { next.semestre = ""; next.grupo = "" }
+      else if (field === "semestre") { next.grupo = "" }
+      return next
+    })
+    if (errors[field]) setErrors((prev) => ({ ...prev, [field]: "" }))
   }
+
+  // ─── Validate ───────────────────────────────────────────────────────────
+
+  const validate = () => {
+    const e: Record<string, string> = {}
+    if (!userRolId) e.userRolId = "Selecciona un usuario"
+    if (!scope.periodo) e.periodo = "El período es obligatorio"
+    setErrors(e)
+    return Object.keys(e).length === 0
+  }
+
+  // ─── Submit ─────────────────────────────────────────────────────────────
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    
-    if (!validateForm()) {
-      return
-    }
-
+    if (!validate()) return
     setIsLoading(true)
-
     try {
-      const dataToSend = {
-        user_rol_id: formData.userRolId,
-        prog_id: formData.progId
+      const payload = {
+        user_rol_id: userRolId,
+        periodo: scope.periodo,
+        sede: scope.sede || null,
+        facultad: scope.facultad || null,
+        programa: scope.programa || null,
+        semestre: scope.semestre || null,
+        grupo: scope.grupo || null,
       }
 
       if (userProg?.id) {
-        // Actualizar asignación existente: PUT /user/prog/{id}
-        const response = await userProgService.update(userProg.id, dataToSend)
-        if (!response.success) {
-          throw new Error((response.error as any)?.message || "No se pudo actualizar la asignación")
-        }
-        toast({
-          title: "¡Actualización exitosa!",
-          description: "La asignación de programa se actualizó correctamente"
-        })
+        const res = await userProgService.update(userProg.id, payload)
+        if (!res.success) throw new Error("No se pudo actualizar")
+        toast({ title: "Actualizado", description: "Asignación actualizada correctamente" })
       } else {
-        // Crear nueva asignación: POST /user/prog
-        const response = await userProgService.create(dataToSend)
-        if (!response.success) {
-          throw new Error((response.error as any)?.message || "No se pudo crear la asignación")
-        }
-        toast({
-          title: "¡Creación exitosa!",
-          description: "Programa asignado correctamente al usuario"
-        })
+        const res = await userProgService.create(payload)
+        if (!res.success) throw new Error("No se pudo crear")
+        toast({ title: "Creado", description: "Scope asignado correctamente" })
       }
-
       onSuccess()
       onClose()
-    } catch (error: any) {
-      const errorMessage = error?.response?.data?.message || "No se pudo completar la operación"
+    } catch (err: any) {
       toast({
         title: "Error al guardar",
-        description: errorMessage,
-        variant: "destructive"
+        description: err?.response?.data?.message || err?.message || "Error desconocido",
+        variant: "destructive",
       })
     } finally {
       setIsLoading(false)
     }
   }
 
-  const handleUserRolSelect = (value: string) => {
-    const selectedUserRol = userRoles.find(ur => ur.id.toString() === value)
-    if (selectedUserRol) {
-      setFormData(prev => ({ ...prev, userRolId: selectedUserRol.id }))
-      
-      if (errors.userRolId) {
-        setErrors(prev => ({ ...prev, userRolId: "" }))
-      }
-    }
-  }
+  const selectedUserRol = userRoles.find((ur) => ur.id === userRolId)
 
-  const handleProgramaSelect = (value: string) => {
-    const selectedPrograma = programas.find(p => p.id.toString() === value)
-    if (selectedPrograma) {
-      setFormData(prev => ({ ...prev, progId: selectedPrograma.id }))
-      
-      if (errors.progId) {
-        setErrors(prev => ({ ...prev, progId: "" }))
-      }
-    }
-  }
-
-  const selectedUserRol = userRoles.find(ur => ur.id === formData.userRolId)
-  const selectedPrograma = programas.find(p => p.id === formData.progId)
+  // ─── Render ─────────────────────────────────────────────────────────────
 
   return (
     <Dialog open={isOpen} onOpenChange={onClose}>
-      <DialogContent className="sm:max-w-2xl max-h-[90vh] overflow-y-auto">
-        <DialogHeader className="text-center sm:text-left">
-          <div className="flex items-center gap-3 mb-3">
+      <DialogContent className="sm:max-w-xl max-h-[90vh] overflow-y-auto">
+        <DialogHeader>
+          <div className="flex items-center gap-3 mb-2">
             <div className="p-2 bg-primary/10 rounded-lg">
-              {userProg?.id ? (
-                <Edit3 className="h-5 w-5 text-primary" />
-              ) : (
-                <Plus className="h-5 w-5 text-primary" />
-              )}
+              {userProg?.id ? <Edit3 className="h-5 w-5 text-primary" /> : <Plus className="h-5 w-5 text-primary" />}
             </div>
-            <div className="flex-1">
-              <DialogTitle className="text-xl font-semibold flex items-center gap-2">
-                {userProg?.id ? "Editar Asignación de Programa" : "Nueva Asignación de Programa"}
-                <GraduationCap className="h-5 w-5 text-primary" />
+            <div>
+              <DialogTitle className="text-xl font-semibold">
+                {userProg?.id ? "Editar Scope de Usuario" : "Nuevo Scope de Usuario"}
               </DialogTitle>
-              <p className="text-sm text-muted-foreground mt-1">
-                {userProg?.id 
-                  ? "Modifica la asignación de programa del usuario"
-                  : "Asigna un programa académico a un usuario con rol"
-                }
+              <p className="text-sm text-muted-foreground mt-0.5">
+                Define el alcance académico del usuario en el sistema
               </p>
             </div>
           </div>
         </DialogHeader>
 
-        <Card className="border-0 shadow-none bg-muted/20">
-          <CardContent className="p-5">
-            <form onSubmit={handleSubmit} className="space-y-6">
-              
-              {/* Campo Usuario con Rol - Select */}
-              <div className="space-y-3">
-                <Label htmlFor="userRolId" className="text-sm font-medium flex items-center gap-2">
+        <form onSubmit={handleSubmit}>
+          <Card className="border-0 shadow-none bg-muted/20">
+            <CardContent className="p-5 space-y-5">
+
+              {/* Usuario con Rol */}
+              <div className="space-y-1.5">
+                <Label className="text-sm font-medium flex items-center gap-1.5">
                   <User className="h-4 w-4 text-primary" />
-                  Usuario con Rol
+                  Usuario con Rol <span className="text-destructive">*</span>
                 </Label>
-                <Select 
-                  value={formData.userRolId.toString()} 
-                  onValueChange={handleUserRolSelect}
+                <Select
+                  value={userRolId > 0 ? userRolId.toString() : undefined}
+                  onValueChange={(v) => { setUserRolId(parseInt(v)); setErrors((p) => ({ ...p, userRolId: "" })) }}
                   disabled={isLoadingUserRoles || !!userProg?.id}
                 >
-                  <SelectTrigger 
-                    className={`transition-colors ${errors.userRolId ? 'border-destructive focus:ring-destructive' : ''}`}
-                  >
-                    <SelectValue placeholder={
-                      isLoadingUserRoles ? (
-                        <div className="flex items-center gap-2">
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                          Cargando usuarios...
-                        </div>
-                      ) : "Selecciona un usuario"
-                    } />
+                  <SelectTrigger className={errors.userRolId ? "border-destructive" : ""}>
+                    <SelectValue placeholder={isLoadingUserRoles ? "Cargando..." : "Selecciona un usuario"} />
                   </SelectTrigger>
                   <SelectContent>
-                    {!isLoadingUserRoles && userRoles.length === 0 ? (
-                      <div className="px-2 py-1.5 text-sm text-muted-foreground">
-                        No hay usuarios con roles asignados
-                      </div>
-                    ) : (
-                      userRoles.map((userRol) => (
-                        <SelectItem key={userRol.id} value={userRol.id.toString()}>
-                          <div className="flex flex-col items-start">
-                            <div className="flex items-center gap-2">
-                              <User className="h-4 w-4 text-muted-foreground" />
-                              <span className="font-medium">{userRol.datalogin.user_name}</span>
-                            </div>
-                            <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                              <Badge variant="outline" className="text-xs">
-                                {userRol.rol_nombre}
-                              </Badge>
-                              <span>@{userRol.datalogin.user_username}</span>
-                            </div>
+                    {userRoles.map((ur) => (
+                      <SelectItem
+                        key={ur.id}
+                        value={ur.id.toString()}
+                        textValue={`${ur.datalogin?.user_name ?? ur.id} (${ur.rol_nombre ?? ""})`}
+                      >
+                        <div className="flex flex-col items-start py-0.5">
+                          <div className="flex items-center gap-2">
+                            <span className="font-medium">{ur.datalogin?.user_name ?? `ID ${ur.id}`}</span>
+                            <Badge variant="outline" className="text-xs">{ur.rol_nombre ?? "—"}</Badge>
                           </div>
-                        </SelectItem>
-                      ))
-                    )}
+                          {ur.datalogin?.user_username && (
+                            <span className="text-xs text-muted-foreground">@{ur.datalogin.user_username}</span>
+                          )}
+                        </div>
+                      </SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
                 {errors.userRolId && (
-                  <div className="flex items-center gap-1 text-sm text-destructive">
-                    <AlertCircle className="h-3 w-3" />
-                    {errors.userRolId}
-                  </div>
-                )}
-                {!isLoadingUserRoles && userRoles.length > 0 && (
-                  <div className="text-xs text-muted-foreground">
-                    {userRoles.length} usuario{userRoles.length !== 1 ? 's' : ''} con rol{userRoles.length !== 1 ? 'es' : ''} disponible{userRoles.length !== 1 ? 's' : ''}
-                  </div>
+                  <p className="flex items-center gap-1 text-sm text-destructive">
+                    <AlertCircle className="h-3 w-3" />{errors.userRolId}
+                  </p>
                 )}
               </div>
 
-              {/* Usuario seleccionado preview */}
+              {/* Preview usuario */}
               {selectedUserRol && (
-                <div className="p-3 border rounded-lg bg-primary/5">
-                  <div className="flex items-center justify-between">
-                    <div className="flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="font-medium">{selectedUserRol.datalogin.user_name}</span>
-                        <Badge variant="outline" className="text-xs">
-                          {selectedUserRol.rol_nombre}
-                        </Badge>
-                      </div>
-                      <p className="text-sm text-muted-foreground mt-1">
-                        {selectedUserRol.datalogin.user_email}
-                      </p>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* Campo Programa - Select */}
-              <div className="space-y-3">
-                <Label htmlFor="progId" className="text-sm font-medium flex items-center gap-2">
-                  <BookOpen className="h-4 w-4 text-primary" />
-                  Programa Académico
-                </Label>
-                <Select 
-                  value={formData.progId.toString()} 
-                  onValueChange={handleProgramaSelect}
-                  disabled={isLoadingProgramas}
-                >
-                  <SelectTrigger 
-                    className={`transition-colors ${errors.progId ? 'border-destructive focus:ring-destructive' : ''}`}
-                  >
-                    <SelectValue placeholder={
-                      isLoadingProgramas ? (
-                        <div className="flex items-center gap-2">
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                          Cargando programas...
-                        </div>
-                      ) : "Selecciona un programa"
-                    } />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {!isLoadingProgramas && programas.length === 0 ? (
-                      <div className="px-2 py-1.5 text-sm text-muted-foreground">
-                        No hay programas disponibles
-                      </div>
-                    ) : (
-                      programas.map((programa) => (
-                        <SelectItem key={programa.id} value={programa.id.toString()}>
-                          <div className="flex items-center gap-2">
-                            <GraduationCap className="h-4 w-4 text-muted-foreground" />
-                            {programa.nombre}
-                          </div>
-                        </SelectItem>
-                      ))
+                <div className="flex items-center gap-3 p-3 rounded-lg border bg-primary/5">
+                  <User className="h-4 w-4 text-primary shrink-0" />
+                  <div>
+                    <p className="font-medium text-sm">{selectedUserRol.datalogin?.user_name ?? `ID ${selectedUserRol.id}`}</p>
+                    {selectedUserRol.datalogin?.user_email && (
+                      <p className="text-xs text-muted-foreground">{selectedUserRol.datalogin.user_email}</p>
                     )}
-                  </SelectContent>
-                </Select>
-                {errors.progId && (
-                  <div className="flex items-center gap-1 text-sm text-destructive">
-                    <AlertCircle className="h-3 w-3" />
-                    {errors.progId}
                   </div>
-                )}
-                {!isLoadingProgramas && programas.length > 0 && (
-                  <div className="text-xs text-muted-foreground">
-                    {programas.length} programa{programas.length !== 1 ? 's' : ''} disponible{programas.length !== 1 ? 's' : ''}
+                  <Badge variant="outline" className="ml-auto text-xs">{selectedUserRol.rol_nombre ?? "—"}</Badge>
+                </div>
+              )}
+
+              {/* Scope académico — cascada */}
+              <div className="space-y-3 pt-1 border-t">
+                <p className="text-xs text-muted-foreground font-medium uppercase tracking-wide">
+                  Scope académico — Período → Sede → Facultad → Programa → Semestre → Grupo
+                </p>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <CascadeSelect
+                    icon={Calendar}
+                    label="Período"
+                    value={scope.periodo}
+                    placeholder="Selecciona período"
+                    options={periodos}
+                    required
+                    error={errors.periodo}
+                    onChange={(v) => setScopeField("periodo", v)}
+                  />
+
+                  <CascadeSelect
+                    icon={MapPin}
+                    label="Sede"
+                    value={scope.sede}
+                    placeholder="Todas las sedes"
+                    options={sedes}
+                    disabled={!scope.periodo}
+                    onChange={(v) => setScopeField("sede", v)}
+                  />
+
+                  <CascadeSelect
+                    icon={Building2}
+                    label="Facultad"
+                    value={scope.facultad}
+                    placeholder="Todas las facultades"
+                    options={facultades}
+                    disabled={!scope.sede}
+                    onChange={(v) => setScopeField("facultad", v)}
+                  />
+
+                  <CascadeSelect
+                    icon={GraduationCap}
+                    label="Programa"
+                    value={scope.programa}
+                    placeholder="Todos los programas"
+                    options={programas}
+                    disabled={!scope.facultad}
+                    onChange={(v) => setScopeField("programa", v)}
+                  />
+
+                  <CascadeSelect
+                    icon={BookOpen}
+                    label="Semestre"
+                    value={scope.semestre}
+                    placeholder="Todos"
+                    options={semestres}
+                    disabled={!scope.programa}
+                    onChange={(v) => setScopeField("semestre", v)}
+                  />
+
+                  <CascadeSelect
+                    icon={Users}
+                    label="Grupo"
+                    value={scope.grupo}
+                    placeholder="Todos"
+                    options={grupos}
+                    disabled={!scope.semestre}
+                    onChange={(v) => setScopeField("grupo", v)}
+                  />
+                </div>
+
+                {/* Resumen del scope */}
+                {scope.periodo && (
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {[
+                      { label: "Período", value: scope.periodo },
+                      { label: "Sede", value: scope.sede },
+                      { label: "Facultad", value: scope.facultad },
+                      { label: "Programa", value: scope.programa },
+                      { label: "Semestre", value: scope.semestre },
+                      { label: "Grupo", value: scope.grupo },
+                    ]
+                      .filter((f) => f.value)
+                      .map((f) => (
+                        <Badge key={f.label} variant="outline" className="h-5 gap-1 rounded-full text-[10px]">
+                          <span className="text-muted-foreground">{f.label}:</span>
+                          <span>{f.value}</span>
+                        </Badge>
+                      ))}
                   </div>
                 )}
               </div>
 
-              {/* Programa seleccionado preview */}
-              {selectedPrograma && (
-                <div className="p-3 border rounded-lg bg-secondary/20">
-                  <div className="flex items-center gap-2">
-                    <GraduationCap className="h-5 w-5 text-primary" />
-                    <div>
-                      <div className="font-medium">{selectedPrograma.nombre}</div>
-                      <div className="text-xs text-muted-foreground">ID: {selectedPrograma.id}</div>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* Información adicional */}
+              {/* ID del registro en modo edición */}
               {userProg?.id && (
-                <div className="space-y-2">
-                  <Label className="text-sm font-medium text-muted-foreground">
-                    Información del Registro
-                  </Label>
-                  <div className="flex gap-2">
-                    <Badge variant="outline" className="text-xs">
-                      ID: {userProg.id}
-                    </Badge>
-                  </div>
+                <div className="flex items-center gap-2 pt-1 border-t">
+                  <Badge variant="outline" className="text-xs">ID: {userProg.id}</Badge>
                 </div>
               )}
-            </form>
-          </CardContent>
-        </Card>
 
-        <DialogFooter className="flex flex-col-reverse sm:flex-row gap-2 sm:gap-0 pt-2">
-          <Button 
-            type="button" 
-            variant="outline" 
-            onClick={onClose}
-            className="w-full sm:w-auto"
-            disabled={isLoading}
-          >
-            Cancelar
-          </Button>
-          <Button 
-            type="submit" 
-            onClick={handleSubmit}
-            className="w-full sm:w-auto"
-            disabled={isLoading || isLoadingUserRoles || isLoadingProgramas}
-          >
-            {isLoading ? (
-              <div className="flex items-center gap-2">
-                <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-white"></div>
-                {userProg?.id ? "Actualizando..." : "Creando..."}
-              </div>
-            ) : (
-              <div className="flex items-center gap-2">
-                {userProg?.id ? <Edit3 className="h-4 w-4" /> : <Plus className="h-4 w-4" />}
-                {userProg?.id ? "Actualizar Asignación" : "Crear Asignación"}
-              </div>
-            )}
-          </Button>
-        </DialogFooter>
+            </CardContent>
+          </Card>
+
+          <DialogFooter className="flex flex-col-reverse sm:flex-row gap-2 sm:gap-0 pt-4">
+            <Button type="button" variant="outline" onClick={onClose} disabled={isLoading} className="w-full sm:w-auto">
+              Cancelar
+            </Button>
+            <Button type="submit" disabled={isLoading} className="w-full sm:w-auto">
+              {isLoading ? (
+                <><Loader2 className="mr-2 h-4 w-4 animate-spin" />Guardando...</>
+              ) : userProg?.id ? "Actualizar" : "Crear"}
+            </Button>
+          </DialogFooter>
+        </form>
       </DialogContent>
     </Dialog>
   )

@@ -47,8 +47,12 @@ export interface Prog {
 export interface UserProg {
   id: number;
   user_rol_id: number;
-  prog_id: number;
-  prog_nombre?: string;
+  periodo: string;
+  sede?: string | null;
+  facultad?: string | null;
+  programa?: string | null;
+  semestre?: string | null;
+  grupo?: string | null;
   datalogin?: DataloginInfo;
   fecha_creacion?: string | null;
   fecha_actualizacion?: string | null;
@@ -86,12 +90,22 @@ export interface UpdateProgInput {
 
 export interface CreateUserProgInput {
   user_rol_id: number;
-  prog_id: number;
+  periodo: string;
+  sede?: string | null;
+  facultad?: string | null;
+  programa?: string | null;
+  semestre?: string | null;
+  grupo?: string | null;
 }
 
 export interface UpdateUserProgInput {
   user_rol_id?: number;
-  prog_id?: number;
+  periodo?: string;
+  sede?: string | null;
+  facultad?: string | null;
+  programa?: string | null;
+  semestre?: string | null;
+  grupo?: string | null;
 }
 
 // ========================

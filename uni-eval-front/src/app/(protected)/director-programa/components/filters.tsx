@@ -31,7 +31,6 @@ import {
   BookOpen,
   Users,
   Settings2,
-  Loader2,
   Info,
   RotateCcw,
 } from "lucide-react"
@@ -47,6 +46,7 @@ interface FiltrosState {
   configuracionSeleccionada: number | null
   semestreSeleccionado: string
   periodoSeleccionado: string
+  facultadSeleccionada: string
   programaSeleccionado: string
   grupoSeleccionado: string
   sedeSeleccionada: string
@@ -107,6 +107,7 @@ const normalizeApiResponse = <T,>(response: unknown): T[] => {
 const contarFiltrosActivos = (filtros: FiltrosState): number => {
   return [
     filtros.sedeSeleccionada,
+    filtros.facultadSeleccionada,
     filtros.programaSeleccionado,
     filtros.semestreSeleccionado,
     filtros.grupoSeleccionado,
@@ -196,7 +197,6 @@ function FilterField({
   placeholder: string
   options: string[]
   disabled?: boolean
-  isLoading?: boolean
   onChange: (value: string) => void
 }) {
   return (
@@ -204,7 +204,6 @@ function FilterField({
       <label className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
         <Icon className="h-3.5 w-3.5" />
         {label}
-        {isLoading && <Loader2 className="h-3 w-3 animate-spin" />}
       </label>
       <Select value={value || undefined} onValueChange={onChange} disabled={disabled}>
         <SelectTrigger className="h-9 text-sm bg-card border-border">
@@ -237,22 +236,33 @@ export default function Filtros({
   const [configuraciones, setConfiguraciones] = useState<ConfiguracionTipo[]>([])
   const [periodos, setPeriodos] = useState<string[]>([])
   const [sedes, setSedes] = useState<string[]>([])
+  const [facultades, setFacultades] = useState<string[]>([])
   const [programas, setProgramas] = useState<string[]>([])
   const [semestres, setSemestres] = useState<string[]>([])
   const [grupos, setGrupos] = useState<string[]>([])
   const [loadingData, setLoadingData] = useState(true)
-  const [loadingOpciones, setLoadingOpciones] = useState(false)
   const [configOpen, setConfigOpen] = useState(false)
 
+  const filtrosRef = useRef(filtros)
+  filtrosRef.current = filtros
+
   const aplicarScopeEnFiltros = useCallback(
-    (baseFiltros: FiltrosState, scope?: CfgTScopeItem): FiltrosState => {
+    (baseFiltros: FiltrosState, config?: ConfiguracionTipo): FiltrosState => {
+      const scope = config?.scopes?.[0]
+      const periodo   = config?.periodo  ?? scope?.periodo_nombre  ?? ''
+      const sede      = config?.sede     ?? scope?.sede_nombre     ?? ''
+      const facultad  = config?.facultad ?? ''
+      const programa  = (sede || facultad) ? (config?.programa ?? scope?.programa_nombre ?? '') : ''
+      const semestre  = programa ? (config?.semestre ?? scope?.semestre_nombre ?? '') : ''
+      const grupo     = semestre ? (config?.grupo    ?? scope?.grupo_nombre    ?? '') : ''
       return {
         ...baseFiltros,
-        periodoSeleccionado: scope?.periodo_nombre ?? '',
-        sedeSeleccionada: scope?.sede_nombre ?? '',
-        programaSeleccionado: scope?.programa_nombre ?? '',
-        semestreSeleccionado: scope?.semestre_nombre ?? '',
-        grupoSeleccionado: scope?.grupo_nombre ?? '',
+        periodoSeleccionado:  periodo,
+        sedeSeleccionada:     sede,
+        facultadSeleccionada: facultad,
+        programaSeleccionado: programa,
+        semestreSeleccionado: semestre,
+        grupoSeleccionado:    grupo,
       }
     },
     []
@@ -267,14 +277,8 @@ export default function Filtros({
         setLoadingData(true)
 
         const [configsResponse, periodosResponse] = await Promise.all([
-          configuracionEvaluacionService.getAllByRole().catch((err) => {
-            logger.error('Filtros', 'Error cargando configuraciones', err)
-            return { data: [] }
-          }),
-          filterService.getPeriodos().catch((err) => {
-            logger.error('Filtros', 'Error cargando periodos', err)
-            return []
-          }),
+          configuracionEvaluacionService.getAllByRole().catch(() => ({ data: [] })),
+          filterService.getPeriodos().catch(() => []),
         ])
 
         if (!mounted) return
@@ -285,17 +289,17 @@ export default function Filtros({
         setConfiguraciones(configuracionesData)
         setPeriodos(periodosData)
 
-        // Aplicar configuración y período por defecto
-        const nuevosFiltros = { ...filtros }
+        const currentFiltros = filtrosRef.current
+        const nuevosFiltros = { ...currentFiltros }
         let hasChanges = false
 
-        if (!filtros.configuracionSeleccionada && configuracionesData.length > 0) {
+        if (!currentFiltros.configuracionSeleccionada && configuracionesData.length > 0) {
           const configuracionActiva = configuracionesData.find((c) => c.es_activo)
           nuevosFiltros.configuracionSeleccionada = (configuracionActiva || configuracionesData[0]).id
           hasChanges = true
         }
 
-        if (!filtros.periodoSeleccionado && periodosData.length > 0) {
+        if (!currentFiltros.periodoSeleccionado && periodosData.length > 0) {
           const periodoMasReciente = obtenerPeriodoMasReciente(periodosData)
           if (periodoMasReciente) {
             nuevosFiltros.periodoSeleccionado = periodoMasReciente
@@ -306,11 +310,12 @@ export default function Filtros({
         const configInicial = configuracionesData.find(
           (config) => config.id === nuevosFiltros.configuracionSeleccionada
         )
-        const filtrosConScope = aplicarScopeEnFiltros(nuevosFiltros, configInicial?.scopes?.[0])
+        const filtrosConScope = aplicarScopeEnFiltros(nuevosFiltros, configInicial)
 
         if (
           filtrosConScope.periodoSeleccionado !== nuevosFiltros.periodoSeleccionado ||
           filtrosConScope.sedeSeleccionada !== nuevosFiltros.sedeSeleccionada ||
+          filtrosConScope.facultadSeleccionada !== nuevosFiltros.facultadSeleccionada ||
           filtrosConScope.programaSeleccionado !== nuevosFiltros.programaSeleccionado ||
           filtrosConScope.semestreSeleccionado !== nuevosFiltros.semestreSeleccionado ||
           filtrosConScope.grupoSeleccionado !== nuevosFiltros.grupoSeleccionado
@@ -322,8 +327,6 @@ export default function Filtros({
         if (hasChanges && mounted) {
           onFiltrosChange(nuevosFiltros)
         }
-
-        logger.debug('Filtros', 'Datos iniciales cargados', { configuracionesData, periodosData })
       } catch (error) {
         logger.error('Filtros', 'Error crítico cargando datos iniciales', error)
       } finally {
@@ -332,103 +335,87 @@ export default function Filtros({
     }
 
     cargarDatosIniciales()
+    return () => { mounted = false }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onFiltrosChange, filtros.configuracionSeleccionada])
 
-    return () => {
-      mounted = false
-    }
-  }, [onFiltrosChange, filtros, aplicarScopeEnFiltros])
-
-  // Cargar opciones dinámicas
+  // Cascade 1: periodo → sedes
   useEffect(() => {
     let mounted = true
+    filterService.getSedes(filtros.periodoSeleccionado || undefined)
+      .then((r) => { if (mounted) setSedes(normalizeApiResponse<string>(r)) })
+      .catch((err) => logger.error('Filtros', 'Error cargando sedes', err))
+    return () => { mounted = false }
+  }, [filtros.periodoSeleccionado])
 
-    const cargarOpcionesFiltros = async () => {
-      try {
-        setLoadingOpciones(true)
+  // Cascade 2: sede seleccionada → facultades
+  useEffect(() => {
+    let mounted = true
+    if (!filtros.sedeSeleccionada) { setFacultades([]); return }
+    filterService.getFacultades(filtros.sedeSeleccionada, filtros.periodoSeleccionado || undefined)
+      .then((r) => { if (mounted) setFacultades(normalizeApiResponse<string>(r)) })
+      .catch((err) => logger.error('Filtros', 'Error cargando facultades', err))
+    return () => { mounted = false }
+  }, [filtros.periodoSeleccionado, filtros.sedeSeleccionada])
 
-        // Cargar sedes
-        const sedesResponse = await filterService.getSedes().catch((err) => {
-          logger.error('Filtros', 'Error cargando sedes', err)
-          return []
-        })
-        const sedesData = normalizeApiResponse<string>(sedesResponse)
-        if (mounted) {
-          setSedes(sedesData)
-        }
-
-        // Cargar programas
-        if (filtros.sedeSeleccionada) {
-          const programasResponse = await filterService.getProgramas(
-            filtros.sedeSeleccionada,
-            filtros.periodoSeleccionado || undefined,
-          ).catch((err) => {
-            logger.error('Filtros', 'Error cargando programas', err)
-            return []
-          })
-          const programasData = normalizeApiResponse<string>(programasResponse)
-          if (mounted) {
-            setProgramas(programasData)
-
-            if (programaFijoNombre) {
-              const programaMatch = programasData.find(
-                (programa) => programa.trim().toLowerCase() === programaFijoNombre.trim().toLowerCase(),
-              )
-
-              if (programaMatch && filtros.programaSeleccionado !== programaMatch) {
-                onFiltrosChange({
-                  ...filtros,
-                  programaSeleccionado: programaMatch,
-                })
-              }
-            }
+  // Cascade 3: facultad seleccionada → programas
+  useEffect(() => {
+    let mounted = true
+    if (!filtros.facultadSeleccionada) { setProgramas([]); return }
+    filterService.getProgramas(
+      filtros.periodoSeleccionado || undefined,
+      filtros.sedeSeleccionada || undefined,
+      filtros.facultadSeleccionada,
+    )
+      .then((r) => {
+        if (!mounted) return
+        const programasData = normalizeApiResponse<string>(r)
+        setProgramas(programasData)
+        if (programaFijoNombre) {
+          const match = programasData.find(
+            (p) => p.trim().toLowerCase() === programaFijoNombre.trim().toLowerCase()
+          )
+          if (match && filtrosRef.current.programaSeleccionado !== match) {
+            onFiltrosChange({ ...filtrosRef.current, programaSeleccionado: match })
           }
-        } else {
-          if (mounted) setProgramas([])
         }
+      })
+      .catch((err) => logger.error('Filtros', 'Error cargando programas', err))
+    return () => { mounted = false }
+  }, [filtros.periodoSeleccionado, filtros.sedeSeleccionada, filtros.facultadSeleccionada, programaFijoNombre, onFiltrosChange])
 
-        // Cargar semestres
-        if (filtros.programaSeleccionado) {
-          const semestresResponse = await filterService.getSemestres(
-            filtros.sedeSeleccionada || undefined,
-            filtros.periodoSeleccionado || undefined,
-            filtros.programaSeleccionado,
-          ).catch((err) => {
-            logger.error('Filtros', 'Error cargando semestres', err)
-            return []
-          })
-          if (mounted) setSemestres(normalizeApiResponse<string>(semestresResponse))
-        } else {
-          if (mounted) setSemestres([])
-        }
+  // Cascade 4: + programa → semestres
+  useEffect(() => {
+    let mounted = true
+    if (!filtros.programaSeleccionado) { setSemestres([]); return }
+    filterService.getSemestres(
+      filtros.periodoSeleccionado || undefined,
+      filtros.sedeSeleccionada || undefined,
+      filtros.facultadSeleccionada || undefined,
+      filtros.programaSeleccionado,
+    )
+      .then((r) => { if (mounted) setSemestres(normalizeApiResponse<string>(r)) })
+      .catch((err) => logger.error('Filtros', 'Error cargando semestres', err))
+    return () => { mounted = false }
+  }, [filtros.periodoSeleccionado, filtros.sedeSeleccionada, filtros.facultadSeleccionada, filtros.programaSeleccionado])
 
-        // Cargar grupos
-        if (filtros.semestreSeleccionado) {
-          const gruposResponse = await filterService.getGrupos(
-            filtros.sedeSeleccionada || undefined,
-            filtros.periodoSeleccionado || undefined,
-            filtros.programaSeleccionado || undefined,
-            filtros.semestreSeleccionado,
-          ).catch((err) => {
-            logger.error('Filtros', 'Error cargando grupos', err)
-            return []
-          })
-          if (mounted) setGrupos(normalizeApiResponse<string>(gruposResponse))
-        } else {
-          if (mounted) setGrupos([])
-        }
-      } finally {
-        if (mounted) setLoadingOpciones(false)
-      }
-    }
+  // Cascade 5: + semestre → grupos
+  useEffect(() => {
+    let mounted = true
+    if (!filtros.semestreSeleccionado) { setGrupos([]); return }
+    filterService.getGrupos(
+      filtros.periodoSeleccionado || undefined,
+      filtros.sedeSeleccionada || undefined,
+      filtros.facultadSeleccionada || undefined,
+      filtros.programaSeleccionado || undefined,
+      filtros.semestreSeleccionado,
+    )
+      .then((r) => { if (mounted) setGrupos(normalizeApiResponse<string>(r)) })
+      .catch((err) => logger.error('Filtros', 'Error cargando grupos', err))
+    return () => { mounted = false }
+  }, [filtros.periodoSeleccionado, filtros.sedeSeleccionada, filtros.facultadSeleccionada, filtros.programaSeleccionado, filtros.semestreSeleccionado])
 
-    cargarOpcionesFiltros()
-
-    return () => {
-      mounted = false
-    }
-  }, [filtros.sedeSeleccionada, filtros.periodoSeleccionado, filtros.programaSeleccionado, filtros.semestreSeleccionado, programaFijoNombre, filtros, onFiltrosChange])
-
-  // Aplicar scope apenas llegue de la configuración seleccionada
+  // Aplicar scope al cambiar configuración
   useEffect(() => {
     if (!filtros.configuracionSeleccionada || !configuraciones.length) {
       lastAppliedScopeKeyRef.current = ''
@@ -438,40 +425,35 @@ export default function Filtros({
     const configSeleccionada = configuraciones.find(
       (config) => config.id === filtros.configuracionSeleccionada
     )
-    const scope = configSeleccionada?.scopes?.[0]
-
     if (!configSeleccionada) {
       lastAppliedScopeKeyRef.current = 'no-config'
       return
     }
 
+    const scope = configSeleccionada?.scopes?.[0]
     const scopeKey = [
       configSeleccionada.id,
-      scope?.id ?? 'no-scope',
-      scope?.periodo_nombre ?? '',
-      scope?.sede_nombre ?? '',
-      scope?.programa_nombre ?? '',
-      scope?.semestre_nombre ?? '',
-      scope?.grupo_nombre ?? '',
+      configSeleccionada.periodo ?? scope?.periodo_nombre ?? '',
+      configSeleccionada.sede ?? scope?.sede_nombre ?? '',
+      configSeleccionada.facultad ?? '',
+      configSeleccionada.programa ?? scope?.programa_nombre ?? '',
+      configSeleccionada.semestre ?? scope?.semestre_nombre ?? '',
+      configSeleccionada.grupo ?? scope?.grupo_nombre ?? '',
     ].join('|')
 
     if (lastAppliedScopeKeyRef.current === scopeKey) return
 
-    const nuevosFiltros = aplicarScopeEnFiltros(filtros, scope)
-
+    const nuevosFiltros = aplicarScopeEnFiltros(filtros, configSeleccionada)
     const huboCambios =
       nuevosFiltros.periodoSeleccionado !== filtros.periodoSeleccionado ||
       nuevosFiltros.sedeSeleccionada !== filtros.sedeSeleccionada ||
+      nuevosFiltros.facultadSeleccionada !== filtros.facultadSeleccionada ||
       nuevosFiltros.programaSeleccionado !== filtros.programaSeleccionado ||
       nuevosFiltros.semestreSeleccionado !== filtros.semestreSeleccionado ||
       nuevosFiltros.grupoSeleccionado !== filtros.grupoSeleccionado
 
-    if (huboCambios) {
-      lastAppliedScopeKeyRef.current = scopeKey
-      onFiltrosChange(nuevosFiltros)
-    } else {
-      lastAppliedScopeKeyRef.current = scopeKey
-    }
+    lastAppliedScopeKeyRef.current = scopeKey
+    if (huboCambios) onFiltrosChange(nuevosFiltros)
   }, [filtros, configuraciones, onFiltrosChange, aplicarScopeEnFiltros])
 
   // Handlers
@@ -481,8 +463,9 @@ export default function Filtros({
 
       // Limpiar filtros dependientes según la cascada
       const cascadaLimpiezas: Record<keyof FiltrosState, (keyof FiltrosState)[]> = {
-        periodoSeleccionado: ['sedeSeleccionada', 'programaSeleccionado', 'semestreSeleccionado', 'grupoSeleccionado'],
-        sedeSeleccionada: ['programaSeleccionado', 'semestreSeleccionado', 'grupoSeleccionado'],
+        periodoSeleccionado: ['sedeSeleccionada', 'facultadSeleccionada', 'programaSeleccionado', 'semestreSeleccionado', 'grupoSeleccionado'],
+        sedeSeleccionada: ['facultadSeleccionada', 'programaSeleccionado', 'semestreSeleccionado', 'grupoSeleccionado'],
+        facultadSeleccionada: ['programaSeleccionado', 'semestreSeleccionado', 'grupoSeleccionado'],
         programaSeleccionado: ['semestreSeleccionado', 'grupoSeleccionado'],
         semestreSeleccionado: ['grupoSeleccionado'],
         grupoSeleccionado: [],
@@ -578,6 +561,13 @@ export default function Filtros({
                 onRemove={() => handleFiltroChange('sedeSeleccionada', '')}
               />
             )}
+            {filtros.facultadSeleccionada && (
+              <FilterChip
+                label="Facultad"
+                value={filtros.facultadSeleccionada}
+                onRemove={() => handleFiltroChange('facultadSeleccionada', '')}
+              />
+            )}
             {filtros.programaSeleccionado && (
               <FilterChip
                 label="Programa"
@@ -671,17 +661,26 @@ export default function Filtros({
 
           <Separator className="mb-5" />
 
-          {/* Optional cascading filters */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          {/* Optional cascading filters: periodo → sede → facultad → programa → semestre → grupo */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
             <FilterField
               icon={MapPin}
               label="Sede"
               value={filtros.sedeSeleccionada}
               placeholder="Todas las sedes"
               options={sedes}
-              disabled={loading || loadingOpciones}
-              isLoading={loadingOpciones}
+              disabled={loading}
               onChange={(v) => handleFiltroChange('sedeSeleccionada', v)}
+            />
+
+            <FilterField
+              icon={GraduationCap}
+              label="Facultad"
+              value={filtros.facultadSeleccionada}
+              placeholder="Todas"
+              options={facultades}
+              disabled={loading}
+              onChange={(v) => handleFiltroChange('facultadSeleccionada', v)}
             />
 
             <FilterField
@@ -690,8 +689,7 @@ export default function Filtros({
               value={filtros.programaSeleccionado}
               placeholder="Todos los programas"
               options={programas}
-              disabled={loading || loadingOpciones || !filtros.sedeSeleccionada || !!programaFijoNombre}
-              isLoading={loadingOpciones && !!filtros.sedeSeleccionada}
+              disabled={loading || !!programaFijoNombre}
               onChange={(v) => handleFiltroChange('programaSeleccionado', v)}
             />
 
@@ -701,8 +699,7 @@ export default function Filtros({
               value={filtros.semestreSeleccionado}
               placeholder="Todos"
               options={semestres}
-              disabled={loading || loadingOpciones || !filtros.programaSeleccionado}
-              isLoading={loadingOpciones && !!filtros.programaSeleccionado}
+              disabled={loading || !filtros.programaSeleccionado}
               onChange={(v) => handleFiltroChange('semestreSeleccionado', v)}
             />
 
@@ -712,8 +709,7 @@ export default function Filtros({
               value={filtros.grupoSeleccionado}
               placeholder="Todos"
               options={grupos}
-              disabled={loading || loadingOpciones || !filtros.semestreSeleccionado}
-              isLoading={loadingOpciones && !!filtros.semestreSeleccionado}
+              disabled={loading || !filtros.semestreSeleccionado}
               onChange={(v) => handleFiltroChange('grupoSeleccionado', v)}
             />
           </div>

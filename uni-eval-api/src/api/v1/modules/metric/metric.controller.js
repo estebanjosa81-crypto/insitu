@@ -109,7 +109,10 @@ async function docenteComments(req, res, next) {
 
 async function docenteCommentsAnalysis(req, res, next) {
 	try {
-		const data = await service.docenteCommentsAnalysis({ ...req.query, docente: req.params.docente });
+		const data = await service.docenteCommentsAnalysis({
+			...req.query,
+			user_id: req.user?.id ?? null,
+		});
 		successResponse(res, {
 			code: 200,
 			message: messages.GENERAL.SUCCESS.FETCH_SUCCESS,
@@ -122,41 +125,13 @@ async function docenteCommentsAnalysis(req, res, next) {
 
 async function docenteReportDocx(req, res, next) {
 	try {
-		const buf = await service.generateDocxReport({
-			...req.query,
-			docente: req.params.docente
-		});
-		const filename = `reporte_docente_${req.params.docente}.docx`;
+		const buf = await service.generateDocxReport(req.query);
+		const docente = req.query.docente ?? 'informe';
+		const periodo = req.query.periodo ? `_${req.query.periodo}` : '';
+		const filename = `reporte_evaluacion_${docente}${periodo}.docx`;
 		res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
 		res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
 		res.status(200).send(buf);
-	} catch (err) {
-		next(err);
-	}
-}
-
-async function reportePrograma(req, res, next) {
-	try {
-		const data = await service.getReportePrograma(req.query);
-		successResponse(res, { code: 200, message: messages.DASHBOARD.SUCCESS.FETCH_STATS, data });
-	} catch (err) {
-		next(err);
-	}
-}
-
-async function reporteConsolidado(req, res, next) {
-	try {
-		const data = await service.getReporteConsolidado(req.query);
-		successResponse(res, { code: 200, message: messages.DASHBOARD.SUCCESS.FETCH_STATS, data });
-	} catch (err) {
-		next(err);
-	}
-}
-
-async function reporteInstitucional(req, res, next) {
-	try {
-		const data = await service.getReporteInstitucional(req.query);
-		successResponse(res, { code: 200, message: messages.DASHBOARD.SUCCESS.FETCH_STATS, data });
 	} catch (err) {
 		next(err);
 	}
@@ -173,7 +148,4 @@ module.exports = {
 	docenteComments,
 	docenteCommentsAnalysis,
 	docenteReportDocx,
-	reportePrograma,
-	reporteConsolidado,
-	reporteInstitucional,
 };
