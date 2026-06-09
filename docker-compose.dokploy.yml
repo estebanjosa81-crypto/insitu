@@ -30,30 +30,30 @@ services:
       - eval-network
 
   # ---------------------------------------------------------------------------
-  # OLLAMA (LLM local)
+  # OLLAMA (LLM local) — DESACTIVADO: se usa una API de IA externa
   # ---------------------------------------------------------------------------
-  ollama:
-    image: ollama/ollama:latest
-    restart: unless-stopped
-    volumes:
-      - ollama_data:/root/.ollama
-    healthcheck:
-      test: ["CMD", "ollama", "list"]
-      interval: 10s
-      timeout: 10s
-      retries: 10
-      start_period: 30s
-    networks:
-      - eval-network
+  # ollama:
+  #   image: ollama/ollama:latest
+  #   restart: unless-stopped
+  #   volumes:
+  #     - ollama_data:/root/.ollama
+  #   healthcheck:
+  #     test: ["CMD", "ollama", "list"]
+  #     interval: 10s
+  #     timeout: 10s
+  #     retries: 10
+  #     start_period: 30s
+  #   networks:
+  #     - eval-network
 
-  ollama-pull:
-    image: ollama/ollama:latest
-    restart: "no"
-    environment:
-      OLLAMA_HOST: http://ollama:11434
-    entrypoint: ["sh", "-c", "ollama pull ${LLM_MODEL}"]
-    networks:
-      - eval-network
+  # ollama-pull:
+  #   image: ollama/ollama:latest
+  #   restart: "no"
+  #   environment:
+  #     OLLAMA_HOST: http://ollama:11434
+  #   entrypoint: ["sh", "-c", "ollama pull ${LLM_MODEL}"]
+  #   networks:
+  #     - eval-network
 
   # ---------------------------------------------------------------------------
   # DB INIT — importa app.sql si la BD está vacía (funciona con volumen previo)
@@ -189,7 +189,7 @@ services:
 # =============================================================================
 volumes:
   mysql_data:
-  ollama_data:
+  # ollama_data:   # desactivado junto con el servicio ollama
 
 # =============================================================================
 # RED
